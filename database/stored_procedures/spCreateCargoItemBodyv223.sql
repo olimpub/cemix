@@ -13,24 +13,66 @@ CREATE PROCEDURE [dbo].[spCreateCargoItemBodyv223](
 	@Body NVARCHAR(MAX) OUT,
 	@SuccessFlg BIT OUT
 )
+/*
+Version 1.02
+1.02 : Apply DestCodeOverride ('01 - <ItemCode>' / '01,02 - <ItemCode>') and DestPalletComment ('#1: 20 db, #2: 30 db')
+       when building JSON for the receiving intercompany station (@SiteCode = tc.DestinationSiteCode) (2026/11/17)
+*/
 AS 
 BEGIN
 
 BEGIN TRY
 
-	DECLARE @RowID INT, @ItemNo VARCHAR(10),@ItemCode VARCHAR(20),@ItemName NVARCHAR(300),@Qty NUMERIC(9,3),@RowComment NVARCHAR(1000),@Picking VARCHAR(10),@QtyUnit VARCHAR(50), @ItemSegment VARCHAR(20),@GLABsID VARCHAR(50), @CargoID VARCHAR(50), @PickingQty NUMERIC(9,3) ,@StockQty NUMERIC(9,3), @BatchFlg BIT,@LockedFlg BIT, @GrossWeight INT, @OriginalBatchNo NVARCHAR(500), @NetWeight INT
-	SELECT  @ItemCode=ci.ItemCode,@ItemNo=ci.ItemNo, @ItemName = ci.ItemName, @Qty = ci.Qty, @RowComment =  ISNULL(ci.Comment,''), @Picking = 1/*ci.PickingFlg*/ ,@QtyUnit = ci.QtyUnitID, 
-	@GLABsID=CASE WHEN tc.SourceSiteCode=@SiteCode THEN ci.SourceGLABsID ELSE ci.DestinationGLABsID END, 
-	@CargoID=CASE WHEN tc.SourceSiteCode=@SiteCode THEN tc.SourceOperationsID ELSE tc.DestinationOperationsID END, 
-	@PickingQty=ci.Qty%CASE WHEN ISNULL(ci.PalletQty,0) =0 THEN ci.Qty ELSE ci.PalletQty END,
-	--@PickingQty=ROUND((ci.Qty%(ci.Qty/CASE ci.PalletQty WHEN 0 THEN 1 ELSE ci.PalletQty END)),3), --ci.Qty%CASE ci.PalletQty WHEN 0 THEN 1 ELSE ci.PalletQty END,--
-	@StockQty=ISNULL(ci.StockQty,0),
-	@BatchFlg=ISNULL(ci.BatchFlg,0),
-	@GrossWeight=CEILING(ISNULL(ci.GrossWeight,0)),
-	@NetWeight=CEILING(ISNULL(ci.NetWeight,0)),
-	@OriginalBatchNo=ISNULL(ci.Comment,'')
-	FROM tblCargoItem ci INNER JOIN tblCargo tc  ON tc.DeliveryNo=ci.DeliveryNo AND tc.TransportID=ci.TransportID
-	WHERE ci.id=@CargoItemID
+	DECLARE @RowID INT,
+			@ItemNo VARCHAR(10),
+			@ItemCode NVARCHAR(100),
+			@ItemName NVARCHAR(300),
+			@Qty NUMERIC(9,3),
+			@RowComment NVARCHAR(1500),
+			@Picking VARCHAR(10),
+			@QtyUnit VARCHAR(50),
+			@ItemSegment VARCHAR(20),
+			@GLABsID VARCHAR(50),
+			@CargoID VARCHAR(50),
+			@PickingQty NUMERIC(9,3),
+			@StockQty NUMERIC(9,3),
+			@BatchFlg BIT,
+			@LockedFlg BIT,
+			@GrossWeight INT,
+			@OriginalBatchNo NVARCHAR(500),
+			@NetWeight INT,
+			@IsDestSite BIT,
+			@DestPalletComment NVARCHAR(500)
+
+	SELECT
+		@IsDestSite = CASE WHEN tc.DestinationSiteCode = @SiteCode AND ISNULL(tc.SourceSiteCode, '') <> @SiteCode THEN 1 ELSE 0 END,
+		@ItemCode = CASE
+			WHEN tc.DestinationSiteCode = @SiteCode AND ISNULL(tc.SourceSiteCode, '') <> @SiteCode AND ISNULL(ci.DestCodeOverride, '') <> ''
+			THEN ci.DestCodeOverride
+			ELSE ci.ItemCode
+		END,
+		@ItemNo = ci.ItemNo,
+		@ItemName = ci.ItemName,
+		@Qty = ci.Qty,
+		@RowComment = ISNULL(ci.Comment, ''),
+		@Picking = 1 /*ci.PickingFlg*/,
+		@QtyUnit = ci.QtyUnitID,
+		@GLABsID = CASE WHEN tc.SourceSiteCode = @SiteCode THEN ci.SourceGLABsID ELSE ci.DestinationGLABsID END,
+		@CargoID = CASE WHEN tc.SourceSiteCode = @SiteCode THEN tc.SourceOperationsID ELSE tc.DestinationOperationsID END,
+		@PickingQty = ci.Qty % CASE WHEN ISNULL(ci.PalletQty, 0) = 0 THEN ci.Qty ELSE ci.PalletQty END,
+		@StockQty = ISNULL(ci.StockQty, 0),
+		@BatchFlg = ISNULL(ci.BatchFlg, 0),
+		@GrossWeight = CEILING(ISNULL(ci.GrossWeight, 0)),
+		@NetWeight = CEILING(ISNULL(ci.NetWeight, 0)),
+		@OriginalBatchNo = ISNULL(ci.Comment, ''),
+		@DestPalletComment = CASE
+			WHEN tc.DestinationSiteCode = @SiteCode AND ISNULL(tc.SourceSiteCode, '') <> @SiteCode
+			THEN ISNULL(ci.DestPalletComment, '')
+			ELSE ''
+		END
+	FROM tblCargoItem ci
+	INNER JOIN tblCargo tc ON tc.DeliveryNo = ci.DeliveryNo AND tc.TransportID = ci.TransportID
+	WHERE ci.id = @CargoItemID
 
 	SELECT @ItemCode, @ItemName, @Qty
 
@@ -47,10 +89,10 @@ BEGIN TRY
 	END
 	
 	INSERT INTO JSONText
-		SELECT @TransferID,'data.attributes.code',''''+@ItemCode+'''',''
+		SELECT @TransferID,'data.attributes.code','N'''+REPLACE(@ItemCode,'''','''''')+'''',''
 	
 	INSERT INTO JSONText
-		SELECT @TransferID,'data.attributes.name',''''+@ItemName+'''','' 
+		SELECT @TransferID,'data.attributes.name','N'''+REPLACE(@ItemName,'''','''''')+'''','' 
 
 	INSERT INTO JSONText
 		SELECT @TransferID,'data.attributes.remoteId',''''+@ItemNo+'''',''
@@ -88,11 +130,17 @@ BEGIN TRY
 	BEGIN
 		IF(@NetWeight>0)
 		BEGIN
-			SET @RowComment='Súly:' + CAST(@NetWeight AS VARCHAR(10)) +' kg' 
+			SET @RowComment=N'Súly:' + CAST(@NetWeight AS VARCHAR(10)) +' kg' 
 		END
 	END
 
-	
+	IF(@IsDestSite=1 AND @DestPalletComment<>'')
+	BEGIN
+		IF(@RowComment='')
+			SET @RowComment=@DestPalletComment
+		ELSE
+			SET @RowComment=@RowComment + N' | ' + @DestPalletComment
+	END
 
 	IF(@BatchFlg=1 AND (@OriginalBatchNo='' OR @OriginalBatchNo='-' OR @OriginalBatchNo LIKE '%No Batch%'))
 	BEGIN
@@ -103,7 +151,7 @@ BEGIN TRY
 			SELECT @TransferID,'data.attributes.loadingLocked','CAST(1 AS BIT)','' 
 
 			INSERT INTO JSONText
-			SELECT @TransferID,'data.attributes.comment',''''+@RowComment+'''','' 
+			SELECT @TransferID,'data.attributes.comment','N'''+REPLACE(@RowComment,'''','''''')+'''','' 
 	END
 	ELSE
 	BEGIN
@@ -114,7 +162,7 @@ BEGIN TRY
 			SELECT @TransferID,'data.attributes.loadingLocked','CAST(0 AS BIT)','' 
 
 			INSERT INTO JSONText
-			SELECT @TransferID,'data.attributes.comment',''''+@RowComment+'''','' 
+			SELECT @TransferID,'data.attributes.comment','N'''+REPLACE(@RowComment,'''','''''')+'''','' 
 	END
 
 	
@@ -157,16 +205,7 @@ SELECT @Body=RIGHT(@Body,LEN(@Body)-1)
 SET @SuccessFlg=1
 END TRY
 BEGIN CATCH 
-	/*
-		SELECT  
-    ERROR_NUMBER() AS ErrorNumber  
-    ,ERROR_SEVERITY() AS ErrorSeverity  
-    ,ERROR_STATE() AS ErrorState  
-    ,ERROR_PROCEDURE() AS ErrorProcedure  
-    ,ERROR_LINE() AS ErrorLine  
-    ,ERROR_MESSAGE() AS ErrorMessage;  
 	SET @SuccessFlg=0
-	*/
 END CATCH
 END
 GO

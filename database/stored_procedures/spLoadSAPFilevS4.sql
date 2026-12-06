@@ -1,19 +1,21 @@
-/****** Object:  StoredProcedure [dbo].[spLoadSAPFilevS4]    Script Date: 2026. 10. 13. 8:28:31 ******/
+/****** Object:  StoredProcedure [dbo].[spLoadSAPFilevS4]    Script Date: 2026. 11. 12. ******/
 SET ANSI_NULLS ON
 GO
 SET QUOTED_IDENTIFIER ON
 GO
 
-
-
-
-
-
-
-CREATE PROCEDURE [dbo].[spLoadSAPFilevS4](
+CREATE OR ALTER PROCEDURE [dbo].[spLoadSAPFilevS4](
 	@TransferID INT,
 	@SuccessFlg BIT OUT
 )
+/*
+Version 1.04
+
+1.01 : S/4HANA IDoc & Document loader baseline
+1.02 : Propagate BatchFlg = 'X' before deleting Qty = 0 header items and allow all 10 S/4 pallet item codes on TAX filter (2026/11/04)
+1.03 : HU <-> HR Site-to-Partner Transformation for inactive tblClientParams plants (G111/WG111, G112/WG112) (2026/11/12)
+1.04 : Extract EAN11 from E1EDL24 into tblTransferTransportDeliveryItem.EAN and propagate from Qty = 0 header items before deletion (2026/11/17)
+*/
 AS
 BEGIN
 
@@ -91,19 +93,16 @@ BEGIN
 	DeliveryNo VARCHAR(50)
 	)
 
-		DECLARE @Comments TABLE(
+	DECLARE @Comments TABLE(
 		DeliveryNo VARCHAR(30),
 		TDID VARCHAR(10),
 		Comment NVARCHAR(500)
-		)
+	)
 	
 	DECLARE @Comments2 TABLE(
 		DeliveryNo VARCHAR(30),
 		Comment NVARCHAR(1000)
-		)
-
-	
-
+	)
 
 	SELECT @Direction = f.m.value('(ABFER)[1]' ,'VARCHAR(5)'),--Direction
 		@Action=f.m.value('(E1EDT18/QUALF)[1]' ,'VARCHAR(10)'), --Action
@@ -188,48 +187,8 @@ BEGIN
 		from @XML.nodes('/YYSHPMNT06_GLABS/IDOC/E1EDT20') as s(n)
 		CROSS APPLY @XML.nodes('/YYSHPMNT06_GLABS/IDOC/E1EDT20/E1ADRM4') as c(m)
 		CROSS APPLY @XML.nodes('/YYSHPMNT06_GLABS/IDOC/E1EDT20/YE1EDT20_GLABS') as d(m)
-		--CROSS APPLY @XML.nodes('/YYSHPMNT06_GLABS/IDOC/E1EDT20/E1EDT47/E1EDT56') as e(m)
 		CROSS APPLY @XML.nodes('/YYSHPMNT06_GLABS/IDOC/E1EDT20/E1EDT10') as dt(m)
 		WHERE c.m.value('(PARTNER_Q)[1]' ,'VARCHAR(50)')='SP'
-		--AND d.m.value('(PARTNER_Q)[1]' ,'VARCHAR(50)')='OTP' 
-		----AND dt.m.value('(QUALF)[1]' ,'VARCHAR(50)')='002'
-
-		---H311 -Veszprém,H312- Bugyi, H313 - Vác, H314 Debrecen    //TPLST
-
-		/*
-		--Organizer codes
-		BO10 = we organise, outbound
-		BO11 = customer pick up, outbound
-		BO20 = we organise, inbound
-		BO21 = customer / vendor organises, inbound
-		
-		SELECT * FROM [dbo].[tblXrefShipmentOrganizer]
-		
-
-		INSERT INTO [dbo].[tblXrefShipmentOrganizer]
-		SELECT 'BO10',1
-
-		INSERT INTO [dbo].[tblXrefShipmentOrganizer]
-		SELECT 'BO11',0
-
-		INSERT INTO [dbo].[tblXrefShipmentOrganizer]
-		SELECT 'BO20',1
-
-		INSERT INTO [dbo].[tblXrefShipmentOrganizer]
-		SELECT 'BO21',0
-
-		*/
-
-		/*With this??
-		 
-			Forwarding Agent Tracking ID = merged transports
- 
-			@Filkorn Erzsébet
-			For the trucks which need to offload first empty pallets at CEMIX and then load cargo for customers, we will use this field in the freight order.
- 
-			@Jan Holakovský: it is ROOT, STOP_SUCC (Successor_id = 10), STOP_SUCC_DOCREFERENCE (select BTD_ID where BTD_TCO = 12)
-
-		*/
 
 		SELECT @ID=SCOPE_IDENTITY()
 		 
@@ -271,8 +230,6 @@ BEGIN
 			SET @PickupQualifier='007'
 		 END
 
-		 
-
 		--Add Delivery Notes
 		INSERT INTO [dbo].[tblTransferTransportDelivery]
 				   (
@@ -304,14 +261,18 @@ BEGIN
 				   ,[OrganizerMail]
 				   ,[OrganizerZIP]
 				   ,[OrganizerTaxID]
-
 		)
 		SELECT 
 			@TransferID, @ID,
 			s.n.value('(VBELN)[1]' ,'VARCHAR(100)'),
 			@InOut,
 			ISNULL(s.n.value('(INCO1)[1]' ,'VARCHAR(100)') +' ' +s.n.value('(INCO2)[1]' ,'VARCHAR(100)'),''),
-			s.n.value('(BTGEW)[1]' ,'NUMERIC(12,2)'),
+			CAST(
+				TRY_CAST(REPLACE(LTRIM(RTRIM(s.n.value('(BTGEW)[1]' ,'VARCHAR(50)'))), ',', '.') AS NUMERIC(18,3))
+				* CASE UPPER(ISNULL(NULLIF(LTRIM(RTRIM(s.n.value('(GEWEI)[1]' ,'VARCHAR(10)'))), ''), 'KG'))
+					WHEN 'TO' THEN 1000.0 WHEN 'T' THEN 1000.0 WHEN 'G' THEN 0.001 WHEN 'GRM' THEN 0.001 ELSE 1.0
+				  END
+			AS NUMERIC(12,2)),
 			'',
 			z.n.value('(NTANF)[1]' ,'VARCHAR(100)'),
 			b.n.value('(NTANF)[1]' ,'VARCHAR(100)')+b.n.value('(NTANZ)[1]' ,'VARCHAR(100)'),
@@ -360,8 +321,6 @@ BEGIN
 		WHERE z.n.value('(QUALF)[1]' ,'VARCHAR(50)') = @SAPAddressQualifier
 		  AND b.n.value('(QUALF)[1]' ,'VARCHAR(50)') = @PickupQualifier
 
-
-		
 		DECLARE @QS TABLE(
 			DeliveryNo VARCHAR(50),
 			Pos VARCHAR(10),
@@ -378,8 +337,6 @@ BEGIN
 		CROSS APPLY s.n.nodes('E1EDL41') AS z(n)
 		WHERE z.n.value('(QUALI)[1]' ,'VARCHAR(100)')='002'
 
-
-		
 		INSERT INTO [dbo].[tblTransferTransportDeliveryItem]
 				   (
 				   [TransferID]
@@ -398,60 +355,41 @@ BEGIN
 				   ,[NetWeight]
 				   ,[GrossWeight]
 				   ,[WeightUnit]
-				   ,[BatchFlg])
+				   ,[BatchFlg]
+				   ,[EAN])
 		SELECT
 			@TransferID, --TransferID
 			@ID, --TransportNo
 			b.n.value('(VBELN)[1]' ,'VARCHAR(100)'), --DeliveryNo
 			s.n.value('(POSNR)[1]' ,'VARCHAR(100)'),  --ItemNo
 			s.n.value('(MATNR)[1]' ,'VARCHAR(100)'),  --ItemCode
-			ISNULL(s.n.value('(YE1EDL24_GLABS/MAKTX_HU)[1]' ,'VARCHAR(300)'),s.n.value('(ARKTX)[1]' ,'VARCHAR(300)')),  --ItemName MAKTX_HU
+			ISNULL(s.n.value('(YE1EDL24_GLABS/MAKTX_HU)[1]' ,'NVARCHAR(300)'),s.n.value('(ARKTX)[1]' ,'NVARCHAR(300)')),  --ItemName MAKTX_HU
 			CASE WHEN ISNULL(z.n.value('(BSTNR)[1]' ,'VARCHAR(100)'),'') LIKE 'ECO%' THEN ISNULL(s.n.value('(VGBEL)[1]' ,'VARCHAR(100)'),'')
 			ELSE ISNULL(z.n.value('(BSTNR)[1]' ,'VARCHAR(100)'),ISNULL(s.n.value('(VGBEL)[1]' ,'VARCHAR(100)'),'')) END,  --OrderNo
 			s.n.value('(LFIMG)[1]' ,'VARCHAR(100)'),  --Qty
 			s.n.value('(VRKME)[1]' ,'VARCHAR(100)'),  --QtyUnit
-			--s.n.value('(YE1EDL24_GLABS/LABST_VRKME)[1]' ,'VARCHAR(100)'),-- Interim FIX
 			s.n.value('(YE1EDL24_GLABS/LFIMG_PAL)[1]' ,'VARCHAR(100)'),  --PalletQty
 			s.n.value('(E1EDL26/PSTYV)[1]' ,'VARCHAR(100)'),  --TaxCode
-			ISNULL(NULLIF(LTRIM(RTRIM(s.n.value('(LICHN)[1]' ,'NVARCHAR(500)'))),''),LTRIM(RTRIM(s.n.value('(CHARG)[1]' ,'NVARCHAR(500)')))), --Comment	AS Batch Number, --Comment	
+			ISNULL(NULLIF(LTRIM(RTRIM(s.n.value('(LICHN)[1]' ,'NVARCHAR(500)'))),''),LTRIM(RTRIM(s.n.value('(CHARG)[1]' ,'NVARCHAR(500)')))), --Comment AS Batch Number
 			s.n.value('(YE1EDL24_GLABS/LABST_VRKME)[1]' ,'VARCHAR(100)'),  --StockQty
-			REPLACE(s.n.value('(NTGEW)[1]' ,'VARCHAR(100)'),',','.'),  --Net Weight
-			REPLACE(s.n.value('(BRGEW)[1]' ,'VARCHAR(100)'),',','.'),  --Gross Weight
-			s.n.value('(GEWEI)[1]' ,'VARCHAR(100)'),  --Net Weight
-			s.n.value('(HIEVW)[1]' ,'VARCHAR(10)') --BatchFlg
+			TRY_CAST(REPLACE(LTRIM(RTRIM(s.n.value('(NTGEW)[1]' ,'VARCHAR(100)'))),',','.') AS NUMERIC(18,3))
+				* CASE UPPER(ISNULL(COALESCE(NULLIF(LTRIM(RTRIM(s.n.value('(GEWEI)[1]','VARCHAR(10)'))),''), NULLIF(LTRIM(RTRIM(b.n.value('(GEWEI)[1]','VARCHAR(10)'))),'')), 'KG'))
+					WHEN 'TO' THEN 1000.0 WHEN 'T' THEN 1000.0 WHEN 'G' THEN 0.001 WHEN 'GRM' THEN 0.001 ELSE 1.0
+				  END,  --Net Weight (normalized to KG)
+			TRY_CAST(REPLACE(LTRIM(RTRIM(s.n.value('(BRGEW)[1]' ,'VARCHAR(100)'))),',','.') AS NUMERIC(18,3))
+				* CASE UPPER(ISNULL(COALESCE(NULLIF(LTRIM(RTRIM(s.n.value('(GEWEI)[1]','VARCHAR(10)'))),''), NULLIF(LTRIM(RTRIM(b.n.value('(GEWEI)[1]','VARCHAR(10)'))),'')), 'KG'))
+					WHEN 'TO' THEN 1000.0 WHEN 'T' THEN 1000.0 WHEN 'G' THEN 0.001 WHEN 'GRM' THEN 0.001 ELSE 1.0
+				  END,  --Gross Weight (normalized to KG)
+			s.n.value('(GEWEI)[1]' ,'VARCHAR(100)'),  --WeightUnit
+			s.n.value('(HIEVW)[1]' ,'VARCHAR(10)'), --BatchFlg
+			COALESCE(
+				NULLIF(LTRIM(RTRIM(s.n.value('(EAN11)[1]' ,'VARCHAR(50)'))),''),
+				NULLIF(LTRIM(RTRIM(s.n.value('(YE1EDL24_GLABS/EAN11)[1]' ,'VARCHAR(50)'))),'')
+			) --EAN
 		FROM @XML.nodes('/YYSHPMNT06_GLABS/IDOC/E1EDT20/E1EDL20') as b(n)
 		CROSS APPLY b.n.nodes('E1EDL24') AS s(n)
 		CROSS APPLY s.n.nodes('E1EDL41') AS z(n)
 		WHERE z.n.value('(QUALI)[1]' ,'VARCHAR(100)')='002'
-		
-		
-		/*
-		SELECT 'Track'
-				SELECT
-			@TransferID, --TransferID
-			@ID, --TransportNo
-			b.n.value('(VBELN)[1]' ,'VARCHAR(100)'), --DeliveryNo
-			s.n.value('(POSNR)[1]' ,'VARCHAR(100)'),  --ItemNo
-			s.n.value('(MATNR)[1]' ,'VARCHAR(100)'),  --ItemCode
-			ISNULL(s.n.value('(YE1EDL24_GLABS/MAKTX_HU)[1]' ,'VARCHAR(300)'),s.n.value('(ARKTX)[1]' ,'VARCHAR(300)')),  --ItemName
-			ISNULL(s.n.value('(VGBEL)[1]' ,'VARCHAR(100)'),''),  --OrderNo
-			s.n.value('(LFIMG)[1]' ,'VARCHAR(100)'),  --Qty
-			ISNULL(s.n.value('(VRKME)[1]' ,'VARCHAR(100)'),'PCS'),  --QtyUnit
-			s.n.value('(YE1EDL24_GLABS/LABST_VRKME)[1]' ,'VARCHAR(100)') AS PAlletQty,  --StockQty
-			--s.n.value('(YE1EDL24_GLABS/LFIMG_PAL)[1]' ,'VARCHAR(100)'),  --PalletQty
-			s.n.value('(E1EDL26/PSTYV)[1]' ,'VARCHAR(100)'),  --TaxCode
-			s.n.value('(CHARG)[1]' ,'NVARCHAR(500)'), --Comment	
-			s.n.value('(YE1EDL24_GLABS/LABST_VRKME)[1]' ,'VARCHAR(100)'),  --StockQty
-			s.n.value('(NTGEW)[1]' ,'VARCHAR(100)'),  --Net Weight
-			s.n.value('(BRGEW)[1]' ,'VARCHAR(100)'),  --Gross Weight
-			s.n.value('(GEWEI)[1]' ,'VARCHAR(100)')  --Net Weight
-			--CAST(s.n.value('(NTGEW)[1]' ,'VARCHAR(100)') AS NUMERIC(8,3)) AS CASTNETWT,
-			--CAST(s.n.value('(BRGEW)[1]' ,'VARCHAR(100)') AS NUMERIC(8,3)) AS CATGRWT  --Gross Weight
-
-		from @XML.nodes('/YYSHPMNT06_GLABS/IDOC/E1EDT20/E1EDL20') as b(n)
-		CROSS APPLY b.n.nodes('E1EDL24') AS s(n)
-		WHERE NOT EXISTS(SELECT * FROM @QS qs WHERE qs.DeliveryNo=b.n.value('(VBELN)[1]' ,'VARCHAR(100)') AND qs.Pos=s.n.value('(POSNR)[1]' ,'VARCHAR(100)'))
-		*/
 
 		INSERT INTO [dbo].[tblTransferTransportDeliveryItem]
 				   (
@@ -471,30 +409,62 @@ BEGIN
 				   ,[NetWeight]
 				   ,[GrossWeight]
 				   ,[WeightUnit]
-				   ,[BatchFlg])
+				   ,[BatchFlg]
+				   ,[EAN])
 		SELECT
 			@TransferID, --TransferID
 			@ID, --TransportNo
 			b.n.value('(VBELN)[1]' ,'VARCHAR(100)'), --DeliveryNo
 			s.n.value('(POSNR)[1]' ,'VARCHAR(100)'),  --ItemNo
 			s.n.value('(MATNR)[1]' ,'VARCHAR(100)'),  --ItemCode
-			ISNULL(s.n.value('(YE1EDL24_GLABS/MAKTX_HU)[1]' ,'VARCHAR(300)'),s.n.value('(ARKTX)[1]' ,'VARCHAR(300)')),  --ItemName
+			ISNULL(s.n.value('(YE1EDL24_GLABS/MAKTX_HU)[1]' ,'NVARCHAR(300)'),s.n.value('(ARKTX)[1]' ,'NVARCHAR(300)')),  --ItemName
 			ISNULL(s.n.value('(VGBEL)[1]' ,'VARCHAR(100)'),''),  --OrderNo
 			s.n.value('(LFIMG)[1]' ,'VARCHAR(100)'),  --Qty
 			ISNULL(s.n.value('(VRKME)[1]' ,'VARCHAR(100)'),'PCS'),  --QtyUnit
-			--s.n.value('(YE1EDL24_GLABS/LABST_VRKME)[1]' ,'VARCHAR(100)'),-- Interim FIX
 			s.n.value('(YE1EDL24_GLABS/LFIMG_PAL)[1]' ,'VARCHAR(100)'),  --PalletQty
 			s.n.value('(E1EDL26/PSTYV)[1]' ,'VARCHAR(100)'),  --TaxCode
-			ISNULL(NULLIF(LTRIM(RTRIM(s.n.value('(LICHN)[1]' ,'NVARCHAR(500)'))),''),LTRIM(RTRIM(s.n.value('(CHARG)[1]' ,'NVARCHAR(500)')))), --Comment	AS Batch Number
+			ISNULL(NULLIF(LTRIM(RTRIM(s.n.value('(LICHN)[1]' ,'NVARCHAR(500)'))),''),LTRIM(RTRIM(s.n.value('(CHARG)[1]' ,'NVARCHAR(500)')))), --Comment AS Batch Number
 			s.n.value('(YE1EDL24_GLABS/LABST_VRKME)[1]' ,'VARCHAR(100)'),  --StockQty
-			REPLACE(s.n.value('(NTGEW)[1]' ,'VARCHAR(100)'),',','.'),  --Net Weight
-			REPLACE(s.n.value('(BRGEW)[1]' ,'VARCHAR(100)'),',','.'),  --Gross Weight
-			s.n.value('(GEWEI)[1]' ,'VARCHAR(100)'),  --Net Weight
-			s.n.value('(HIEVW)[1]' ,'VARCHAR(10)') --Comment	
+			TRY_CAST(REPLACE(LTRIM(RTRIM(s.n.value('(NTGEW)[1]' ,'VARCHAR(100)'))),',','.') AS NUMERIC(18,3))
+				* CASE UPPER(ISNULL(COALESCE(NULLIF(LTRIM(RTRIM(s.n.value('(GEWEI)[1]','VARCHAR(10)'))),''), NULLIF(LTRIM(RTRIM(b.n.value('(GEWEI)[1]','VARCHAR(10)'))),'')), 'KG'))
+					WHEN 'TO' THEN 1000.0 WHEN 'T' THEN 1000.0 WHEN 'G' THEN 0.001 WHEN 'GRM' THEN 0.001 ELSE 1.0
+				  END,  --Net Weight (normalized to KG)
+			TRY_CAST(REPLACE(LTRIM(RTRIM(s.n.value('(BRGEW)[1]' ,'VARCHAR(100)'))),',','.') AS NUMERIC(18,3))
+				* CASE UPPER(ISNULL(COALESCE(NULLIF(LTRIM(RTRIM(s.n.value('(GEWEI)[1]','VARCHAR(10)'))),''), NULLIF(LTRIM(RTRIM(b.n.value('(GEWEI)[1]','VARCHAR(10)'))),'')), 'KG'))
+					WHEN 'TO' THEN 1000.0 WHEN 'T' THEN 1000.0 WHEN 'G' THEN 0.001 WHEN 'GRM' THEN 0.001 ELSE 1.0
+				  END,  --Gross Weight (normalized to KG)
+			s.n.value('(GEWEI)[1]' ,'VARCHAR(100)'),  --WeightUnit
+			s.n.value('(HIEVW)[1]' ,'VARCHAR(10)'), --BatchFlg
+			COALESCE(
+				NULLIF(LTRIM(RTRIM(s.n.value('(EAN11)[1]' ,'VARCHAR(50)'))),''),
+				NULLIF(LTRIM(RTRIM(s.n.value('(YE1EDL24_GLABS/EAN11)[1]' ,'VARCHAR(50)'))),'')
+			) --EAN
 		from @XML.nodes('/YYSHPMNT06_GLABS/IDOC/E1EDT20/E1EDL20') as b(n)
 		CROSS APPLY b.n.nodes('E1EDL24') AS s(n)
 		WHERE NOT EXISTS(SELECT * FROM @QS qs WHERE qs.DeliveryNo=b.n.value('(VBELN)[1]' ,'VARCHAR(100)') AND qs.Pos=s.n.value('(POSNR)[1]' ,'VARCHAR(100)'))
 	
+		-- Propagate EAN from header item (Qty = 0) or sibling sub-items before deleting Qty = 0 rows
+		UPDATE it
+		SET it.EAN = (
+			SELECT TOP 1 it0.EAN
+			FROM [dbo].[tblTransferTransportDeliveryItem] it0
+			WHERE it0.TransferID = @TransferID
+			  AND it0.DeliveryNo = it.DeliveryNo
+			  AND it0.ItemCode = it.ItemCode
+			  AND ISNULL(it0.EAN, '') <> ''
+		)
+		FROM [dbo].[tblTransferTransportDeliveryItem] it
+		WHERE it.TransferID = @TransferID
+		  AND ISNULL(it.EAN, '') = ''
+		  AND EXISTS (
+			SELECT 1
+			FROM [dbo].[tblTransferTransportDeliveryItem] it0
+			WHERE it0.TransferID = @TransferID
+			  AND it0.DeliveryNo = it.DeliveryNo
+			  AND it0.ItemCode = it.ItemCode
+			  AND ISNULL(it0.EAN, '') <> ''
+		  )
+
 		-- Propagate BatchFlg = 'X' from header item (Qty = 0) or sibling sub-items before deleting Qty = 0 rows
 		UPDATE it
 		SET it.BatchFlg = 'X'
@@ -515,10 +485,21 @@ BEGIN
 		FROM [dbo].[tblTransferTransportDeliveryItem] it
 		WHERE it.TransferID=@TransferID AND it.Qty=0
 
-		--DELETE Tax items, only Pal exchange allowed
+		--DELETE Tax items, only Pal exchange / pallet items allowed (scoped to @TransferID)
 		DELETE it
 		FROM [dbo].[tblTransferTransportDeliveryItem] it
-		WHERE it.TaxCode='TAX' AND it.ItemCode<>'80000036'
+		WHERE it.TransferID = @TransferID
+		  AND it.TaxCode = 'TAX'
+		  AND it.ItemCode NOT IN (
+			  '40000277', '40000278', '40000279', '40000280', '40000281',
+			  '70000003', '70000004', '70000005', '70000006', '80000036', 'K00890000'
+		  )
+		  AND NOT EXISTS (
+			  SELECT 1
+			  FROM [dbo].[tblXrefExceptions] xe
+			  WHERE xe.ExType IN ('PalletItemCode', 'TaxCode')
+			    AND xe.ExValue = it.ItemCode
+		  )
 
 		--New TransportStage Logic
 		DECLARE @Stage TABLE(
@@ -553,9 +534,9 @@ BEGIN
 				z.n.value('(E1ADRM6/COUNTRY1)[1]' ,'NVARCHAR(3)'), --PartnerCountry
 				z.n.value('(E1ADRM6/CITY1)[1]' ,'NVARCHAR(150)'), --PartnerCity
 				z.n.value('(E1ADRM6/STREET1)[1]' ,'NVARCHAR(150)'), --PartnerAddress
-				z.n.value('(E1ADRM6/TELEPHONE1)[1]' ,'VARCHAR(100)'), --PartnerPhone??
-				z.n.value('(E1ADRM6/E_MAIL)[1]' ,'VARCHAR(500)'), --PartnerMail??
-				z.n.value('(E1ADRM6/POSTL_COD1)[1]' ,'VARCHAR(500)') --PartnerZIP??
+				z.n.value('(E1ADRM6/TELEPHONE1)[1]' ,'VARCHAR(100)'), --PartnerPhone
+				z.n.value('(E1ADRM6/E_MAIL)[1]' ,'VARCHAR(500)'), --PartnerMail
+				z.n.value('(E1ADRM6/POSTL_COD1)[1]' ,'VARCHAR(500)') --PartnerZIP
 			from @XML.nodes('/YYSHPMNT06_GLABS/IDOC/E1EDT20/E1EDK33') as s(n)
 			CROSS APPLY s.n.nodes('E1EDT01') as x(n)
 			CROSS APPLY s.n.nodes('E1EDT44') as z(n)
@@ -637,9 +618,37 @@ BEGIN
 						THEN (SELECT TOP 1 cp.WHZIP FROM tblClientParams cp WHERE SiteCode=@SiteCode) 
 						ELSE PartnerZIP END
 					FROM @Stage st
-					--WHERE st.Direction=0
 
-					----FOR S4 LET'S TURN OFF STAGING LOGIC!!!!!   START
+			-- Normalize inactive Cemix plant master data (e.g. G111/WG111, G112/WG112) on stage endpoints
+			UPDATE ts
+			SET ts.PartnerCodeFrom    = ISNULL(cp.WHCode, ts.PartnerCodeFrom),
+				ts.PartnerNameFrom    = ISNULL(cp.WHName, ts.PartnerNameFrom),
+				ts.PartnerCountryFrom = ISNULL(cp.WHCountry, ts.PartnerCountryFrom),
+				ts.PartnerCityFrom    = ISNULL(cp.WHCity, ts.PartnerCityFrom),
+				ts.PartnerAddressFrom = ISNULL(cp.WHAddress, ts.PartnerAddressFrom),
+				ts.PartnerPhoneFrom   = ISNULL(cp.WHPhone, ts.PartnerPhoneFrom),
+				ts.PartnerMailFrom    = ISNULL(cp.WHMail, ts.PartnerMailFrom),
+				ts.PartnerZIPFrom     = ISNULL(cp.WHZIP, ts.PartnerZIPFrom)
+			FROM [dbo].[tblTransferTransportStage] ts
+			INNER JOIN [dbo].[tblClientParams] cp
+				ON (cp.SiteCode = ts.PartnerCodeFrom OR cp.WHCode = ts.PartnerCodeFrom)
+			   AND ISNULL(cp.ActiveFlg, 0) = 0
+			WHERE ts.TransferID = @TransferID;
+
+			UPDATE ts
+			SET ts.PartnerCodeTo    = ISNULL(cp.WHCode, ts.PartnerCodeTo),
+				ts.PartnerNameTo    = ISNULL(cp.WHName, ts.PartnerNameTo),
+				ts.PartnerCountryTo = ISNULL(cp.WHCountry, ts.PartnerCountryTo),
+				ts.PartnerCityTo    = ISNULL(cp.WHCity, ts.PartnerCityTo),
+				ts.PartnerAddressTo = ISNULL(cp.WHAddress, ts.PartnerAddressTo),
+				ts.PartnerPhoneTo   = ISNULL(cp.WHPhone, ts.PartnerPhoneTo),
+				ts.PartnerMailTo    = ISNULL(cp.WHMail, ts.PartnerMailTo),
+				ts.PartnerZIPTo     = ISNULL(cp.WHZIP, ts.PartnerZIPTo)
+			FROM [dbo].[tblTransferTransportStage] ts
+			INNER JOIN [dbo].[tblClientParams] cp
+				ON (cp.SiteCode = ts.PartnerCodeTo OR cp.WHCode = ts.PartnerCodeTo)
+			   AND ISNULL(cp.ActiveFlg, 0) = 0
+			WHERE ts.TransferID = @TransferID;
 
 			--Delivery Comment logic outbound logic
 			INSERT INTO @Comments(DeliveryNo,TDID,Comment)
@@ -653,15 +662,10 @@ BEGIN
 			FROM @XML.nodes('/YYSHPMNT06_GLABS/IDOC/E1EDT20/E1EDL20') AS s(n)
 			CROSS APPLY s.n.nodes('E1TXTH8') AS z(n);
 
-		
-			--Update comment form multiple rows
+			--Update comment from multiple rows
 			UPDATE ttd
 			SET ttd.Comment=cc.Comment
-			FROM tblTransferTransportDelivery ttd INNER JOIN @Comments cc ON cc.DeliveryNo=ttd.DeliveryNo
-			
-			--HERE ADD Comment in case of inbound
-
-		
+			FROM tblTransferTransportDelivery ttd INNER JOIN @Comments cc ON cc.DeliveryNo=ttd.DeliveryNo AND ttd.TransferID=@TransferID
 
 			UPDATE ts
 			SET ts.SiteIDFrom=ISNULL(tc.SiteCode,tc2.SiteCode)
@@ -669,7 +673,6 @@ BEGIN
 			LEFT OUTER JOIN tblClientParams tc ON tc.SiteCode=ts.PartnerCodeFrom AND tc.ActiveFlg=1
 			LEFT OUTER JOIN tblClientParams tc2 ON tc2.WHCode=ts.PartnerCodeFrom AND tc2.ActiveFlg=1
 			WHERE ts.TransferID=@TransferID
-
 
 			UPDATE ts
 			SET ts.SiteIDTo=ISNULL(tc.SiteCode,tc2.SiteCode)
@@ -688,7 +691,11 @@ BEGIN
 
 			UPDATE tdd
 			SET tdd.PartnerCode=st.PartnerCodeFrom, tdd.PartnerName=st.PartnerNameFrom, tdd.PartnerCountry=st.PartnerCountryFrom,
-			tdd.PartnerCity=st.PartnerCityFrom, tdd.PartnerAddress=st.PartnerAddressFrom,tdd.PartnerZIP=st.PartnerZIPFrom
+			tdd.PartnerCity=st.PartnerCityFrom, tdd.PartnerAddress=st.PartnerAddressFrom,tdd.PartnerZIP=st.PartnerZIPFrom,
+			tdd.PartnerPhone=CASE WHEN @InOut=1 THEN st.PartnerPhoneFrom ELSE tdd.PartnerPhone END,
+			tdd.PartnerMail=CASE WHEN @InOut=1 THEN st.PartnerMailFrom ELSE tdd.PartnerMail END,
+			tdd.PartnerTaxID=CASE WHEN @InOut=1 THEN NULL ELSE tdd.PartnerTaxID END,
+			tdd.ContactInfo=CASE WHEN @InOut=1 THEN NULL ELSE tdd.ContactInfo END
 			FROM [dbo].[tblTransferTransportDelivery] tdd 
 			INNER JOIN [dbo].[tblTransferTransportStage] st ON st.DeliveryNo=tdd.DeliveryNo AND st.TransferID=tdd.TransferID
 			WHERE tdd.TransferID=@TransferID AND tdd.Direction=0
@@ -700,8 +707,33 @@ BEGIN
 			INNER JOIN [dbo].[tblTransferTransportStage] st ON st.DeliveryNo=tdd.DeliveryNo AND st.TransferID=tdd.TransferID
 			WHERE tdd.TransferID=@TransferID AND tdd.Direction=1
 
-			----FOR S4 LET'S TURN OFF STAGING LOGIC!!!!!   END
+			-- Site-to-Partner Transformation: if shipping PlantCode is an inactive Cemix site (e.g. G111/G112)
+			-- and deliveries target an active GLABs site (e.g. H311..H315), reassign PlantCode to the active site
+			IF EXISTS (
+				SELECT 1
+				FROM [dbo].[tblClientParams] cp
+				WHERE cp.SiteCode = @SiteCode
+				  AND ISNULL(cp.ActiveFlg, 0) = 0
+			)
+			BEGIN
+				DECLARE @TargetActiveSite VARCHAR(10);
+				SELECT TOP 1 @TargetActiveSite = tdd.SiteID
+				FROM [dbo].[tblTransferTransportDelivery] tdd
+				WHERE tdd.TransferID = @TransferID
+				  AND tdd.SiteID IS NOT NULL
+				ORDER BY tdd.id ASC;
 
+				IF @TargetActiveSite IS NOT NULL
+				BEGIN
+					UPDATE tt
+					SET tt.PlantName = CASE WHEN ISNULL(tt.PlantName, '') = '' THEN tt.PlantCode ELSE tt.PlantName END,
+						tt.PlantCode = @TargetActiveSite
+					FROM [dbo].[tblTransferTransport] tt
+					WHERE tt.TransferID = @TransferID;
+
+					SET @SiteCode = @TargetActiveSite;
+				END
+			END
 
 			--Define Organizer
 			DECLARE @SelfOrganized BIT
@@ -715,87 +747,17 @@ BEGIN
 				tt.OrganizerMail=ISNULL(ttd.OrganizerMail,tt.CarrierMail),	tt.OrganizerName=ISNULL(ttd.OrganizerName,tt.CarrierName), tt.OrganizerPhone=ISNULL(ttd.OrganizerPhone,tt.CarrierPhone), tt.OrganizerZIP=ISNULL(ttd.OrganizerZIP,tt.CarrierZIP),tt.OrganizerTaxID=ISNULL(ttd.OrganizerTaxID,tt.CarrierTaxID)
 				FROM [dbo].[tblTransferTransport] tt
 				INNER JOIN [dbo].[tblTransferTransportDelivery] ttd ON ttd.TransportID=tt.id
-				WHERE ttd.id=(SELECT MIN(ttd2.id) FROM [dbo].[tblTransferTransportDelivery] ttd2 WHERE ttd2.TransferID=@TransferID) --AND ttd2.OrganizerCode IS NOT NULL)
+				WHERE ttd.id=(SELECT MIN(ttd2.id) FROM [dbo].[tblTransferTransportDelivery] ttd2 WHERE ttd2.TransferID=@TransferID)
 				AND tt.TransferID=@TransferID
 			END
 		
-
 		--TURN ON 'LHU01' AND 'LRO01' FOR S4 START
-		
 		UPDATE tdd
 		SET tdd.StageNo=st.StageNo, tdd.PartnerCode=CASE WHEN tdd.PartnerCode IN('CLHU01','CLRO01') THEN st.AddressNo ELSE tdd.PartnerCode END
 		FROM [dbo].[tblTransferTransportDelivery] tdd 
 		INNER JOIN [dbo].[tblTransferTransportStage] st ON st.DeliveryNo=tdd.DeliveryNo AND st.TransferID=tdd.TransferID
 		WHERE tdd.TransferID=@TransferID
-		
-        --Define Real Site Code
 		--TURN ON 'LHU01' AND 'LRO01' FOR S4 END
-
-
-		--SITE LOGIC TURN OFF FOR S4 START
-		/*
-		DECLARE @SiteCode VARCHAR(15), @PartnerFrom VARCHAR(50), @PartnerTo VARCHAR(50)
-	
-		SELECT @PartnerFrom = sta.PartnerCodeFrom, @PartnerTo=sta.PartnerCodeTo  
-		FROM tblTransferTransportStage sta 
-		WHERE sta.TransferID=@TransferID 
-		AND sta.StageNo=(
-			SELECT MIN(sta2.StageNo) FROM tblTransferTransportStage sta2 WHERE sta2.TransferID=@TransferID
-			)
-		
-		IF EXISTS(SELECT * FROM tblClientParams cp WHERE cp.SiteCode=@PartnerFrom AND cp.ActiveFlg=1)
-		BEGIN
-			SET @SiteCode=@PartnerFrom	
-		END
-
-		IF (@SiteCode IS NULL AND EXISTS(SELECT * FROM tblClientParams cp WHERE cp.SiteCode=@PartnerTo AND cp.ActiveFlg=1))
-		BEGIN
-			SET @SiteCode=@PartnerTo
-		END
-
-		IF(@SiteCode IS NOT NULL)
-		BEGIN
-			UPDATE tblTransferTransport
-			SET PlantCode=@SiteCode
-			WHERE TransferID=@TransferID
-		END
-		*/
-		--SITE LOGIC TURN OFF FOR S4 END
-
-
-		--TURN OFF SPECIAL LOGICS FOR S4 START
-		/*
-		--Special Logics
-		--If SiteCode Customer pallet come back Y006
-		UPDATE ts
-		SET ts.SiteIDTo=NULL
-		FROm tblTransferTransportStage ts
-		WHERE ts.TransferID=@TransferID AND ts.SiteIDFrom=ts.SiteIDTo
-
-		UPDATE ttd 
-		SET ttd.Direction=0
-		FROM tblTransferTransportDelivery ttd INNER JOIN tblClientParams tc 
-		ON tc.SiteCode=ttd.SiteID WHERE ttd.SiteID=ttd.PartnerCode AND ttd.TransferID=@TransferID AND tc.ActiveFlg=1
-
-
-		--If WHCode and PartnerName<>WhName Pallet repair Out
-		UPDATE ttd 
-		SET ttd.Direction=0
-		FROM tblTransferTransportDelivery ttd 	INNER JOIN tblClientParams tc 
-		ON tc.WHCode=ttd.PartnerCode AND tc.WHName=ttd.PartnerName AND tc.SiteCode=ttd.SiteID
-		WHERE ttd.TransferID=@TransferID AND tc.ActiveFlg=1
-
-		--If WHCode and PartnerName=WhName Pallet repair in
-		UPDATE ttd 
-		SET ttd.Direction=0
-		FROM tblTransferTransportDelivery ttd 	INNER JOIN tblClientParams tc 
-		ON tc.WHCode=ttd.PartnerCode AND tc.WHName<>ttd.PartnerName AND tc.SiteCode=ttd.SiteID
-		WHERE ttd.TransferID=@TransferID AND tc.ActiveFlg=1
-		*/
-		--TURN OFF SPECIAL LOGICS FOR S4 END
-
-
-		--LHU001 logic
 
 		UPDATE tblTransferIn
 		SET FileType=1, LoadFlg=1
@@ -814,7 +776,6 @@ BEGIN CATCH
 	SET LoadFlg=0
 	WHERE id=@TransferID
 
-
 	SELECT ERROR_NUMBER() AS ErrorNumber,
     ERROR_SEVERITY() AS ErrorSeverity,
     ERROR_STATE() AS ErrorState,
@@ -822,7 +783,6 @@ BEGIN CATCH
     ERROR_LINE() AS ErrorLine,
     ERROR_MESSAGE() AS ErrorMessage;
 	SELECT @Msg=ERROR_MESSAGE()
-	--SET @Msg='SAP Load failure'
 	INSERT INTO tblLog(SPName,Inparams,Outparams,Msg,SuccessFlg,TransportNo,ProcessID,TransferIn)
 	SELECT 'spLoadSAPFilevS4','@TransferID='+CAST(@TransferID AS VARCHAR(20)),'',@Msg,0,@TransportNo,1,@TransferID
 

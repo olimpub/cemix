@@ -13,6 +13,7 @@ CREATE TABLE [dbo].[tblShipmentDocument](
 	[Status] [smallint] NULL,
 	[DocumentID] [varchar](50) NULL,
 	[DocumentStatus] [smallint] NULL,
+	[DocCode] [varchar](50) NULL,
 PRIMARY KEY CLUSTERED 
 (
 	[id] ASC

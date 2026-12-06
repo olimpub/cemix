@@ -12,6 +12,10 @@ CREATE PROCEDURE [dbo].[spCreateFileBodyS4](
 	@Body NVARCHAR(MAX) OUT,
 	@SuccessFlg BIT OUT
 )
+/*
+Version 1.02
+1.02 : Support DocCode = 'PACKING_LIST' ('PL_' + DeliveryNo + '_' + DocumentID) and direct tblCargo lookup (2026/11/17)
+*/
 AS 
 BEGIN
 
@@ -20,42 +24,36 @@ BEGIN TRY
 --SELECT * FROM tblShipmentDocument 
 --SELECT * FROm tblXrefDocumentType
 
-DECLARE @TransportExists BIT, @TransportID VARCHAR(100), @DeliveryNo VARCHAR(100), @Content NVARCHAR(MAX), @CargoID VARCHAR(30), @DocumentType VARCHAR(50), @ExportType VARCHAR(20),@DocumentName VARCHAR(100)
-SELECT @TransportID= sd.TransportID, @DeliveryNo = sd.DeliveryNo, @Content=sd.PDFData, @DocumentType = sd.GLABsID--, @ExportType=xd.SAPID 
+DECLARE @TransportExists BIT, @TransportID VARCHAR(100), @DeliveryNo VARCHAR(100), @Content NVARCHAR(MAX), @CargoID VARCHAR(50), @DocumentType VARCHAR(50), @ExportType VARCHAR(20), @DocumentName VARCHAR(100), @DocCode VARCHAR(50)
+SELECT @TransportID = sd.TransportID, @DeliveryNo = sd.DeliveryNo, @Content = sd.PDFData, @DocumentType = sd.GLABsID, @DocCode = sd.DocCode
 FROM tblShipmentDocument sd
---LEFT OUTER JOIN tblXrefDocumentType xd ON xd.GLABsID=sd.GLABsID
-WHERE sd.id=@DocumentID
-IF EXISTS(SELECT * FROM tblXrefDocumentType xd WHERE xd.GLABsID=@DocumentType AND ((xd.SAPID='DN') OR (xd.SAPID='DELIVERY_NOTE')))
+WHERE sd.id = @DocumentID
+
+IF @DocCode = 'PACKING_LIST'
+   OR EXISTS(SELECT * FROM tblXrefDocumentType xd WHERE xd.GLABsID = @DocumentType AND xd.SAPID IN ('PL', 'PLS4', 'PACKING_LIST'))
 BEGIN
-	SET @DocumentName='DN_'+@DeliveryNo+'_'+CAST(@DocumentID AS varchar(10))
+	SET @DocumentName = 'PL_' + @DeliveryNo + '_' + CAST(@DocumentID AS varchar(10))
+END
+ELSE IF EXISTS(SELECT * FROM tblXrefDocumentType xd WHERE xd.GLABsID = @DocumentType AND ((xd.SAPID = 'DN') OR (xd.SAPID = 'DELIVERY_NOTE')))
+BEGIN
+	SET @DocumentName = 'DN_' + @DeliveryNo + '_' + CAST(@DocumentID AS varchar(10))
 END
 ELSE
 BEGIN
-	SET @DocumentName='CMR_'+@TransportID+'_'+CAST(@DocumentID AS varchar(10))
+	SET @DocumentName = 'CMR_' + @TransportID + '_' + CAST(@DocumentID AS varchar(10))
 END
-/*
-IF(ISNULL(@ExportType,'')='DLV')
-BEGIN
-	SET @DocumentName='DN'+@DeliveryNo
-END
-ELSE IF((ISNULL(@ExportType,'')='CRM'))
-BEGIN
-	SET @DocumentName='CRM'+@TransportID
-END
-ELSE
-BEGIN
-	SET @DocumentName='NA'+@DeliveryNo
-END
-*/
---SET @DocumentName=CAST(@DocumentID AS varchar(10))+'_'+@TransportID
 
+SELECT @CargoID = MAX(tc.GLABsID)
+FROM tblCargo tc
+WHERE tc.TransportID = @TransportID
+  AND tc.DeliveryNo = @DeliveryNo
+  AND tc.GLABsID IS NOT NULL
 
-SELECT @CargoID = MAX(tc.GLABsID) FROM tblShipment ts
-INNER JOIN tblTransport tts ON tts.TransportNo=ts.TransportID
-INNER JOIN tblClientParams cp ON cp.SiteCode=ts.SiteCode
-INNER JOIN tblCargo tc ON tc.TransportID=tts.TransportNo AND tc.SourceSiteCode=ts.SiteCode 
-LEFT OUTER JOIN tblShipmentDocument tsd ON tsd.TransportID=tc.TransportID AND tsd.DeliveryNo=tc.DeliveryNo
-WHERE tsd.id=@DocumentID
+IF ISNULL(@CargoID, '') = '' OR ISNULL(@DocumentType, '') = ''
+BEGIN
+	SET @SuccessFlg = 0
+	RETURN
+END
 
 --SELECT @ShipmentID, @Direction,@NoOfItems,@DeliveryNo
 

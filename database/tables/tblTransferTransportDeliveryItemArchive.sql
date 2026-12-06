@@ -22,6 +22,7 @@ CREATE TABLE [dbo].[tblTransferTransportDeliveryItemArchive](
 	[GrossWeight] [numeric](12, 3) NULL,
 	[WeightUnit] [varchar](10) NULL,
 	[BatchFlg] [varchar](10) NULL,
+	[EAN] [varchar](50) NULL,
 PRIMARY KEY CLUSTERED 
 (
 	[id] ASC

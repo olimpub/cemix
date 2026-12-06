@@ -1144,19 +1144,43 @@ EXEC @ReturnCode = msdb.dbo.sp_add_jobstep @job_id=@jobId, @step_name=N'Load doc
 		@retry_interval=0, 
 		@os_run_priority=0, @subsystem=N'TSQL', 
 		@command=N'
-DECLARE @DocumentID INT,
+DECLARE @CargoRowID INT,
+		@DocumentID INT,
 		@GLABsID varchar(50),
 		@SuccessFlg bit
+
+-- Generate pending Packing Lists (Feature 1)
+DECLARE @PendingPL TABLE(
+	CargoRowID INT
+)
+
+INSERT INTO @PendingPL (CargoRowID)
+SELECT tc.id
+FROM dbo.tblCargo tc
+WHERE tc.PackingListStatus=0 AND tc.GLABsID IS NOT NULL
+
+WHILE EXISTS(SELECT 1 FROM @PendingPL)
+BEGIN
+	SELECT @CargoRowID = MIN(CargoRowID) FROM @PendingPL
+
+	EXECUTE [dbo].[spGeneratePackingListS4]
+		@CargoRowID=@CargoRowID,
+		@SuccessFlg=@SuccessFlg OUTPUT
+
+	SELECT ''Generate PL'' AS Act, @CargoRowID AS CargoRowID, @SuccessFlg AS SuccessFlg
+
+	DELETE FROM @PendingPL WHERE CargoRowID=@CargoRowID
+END
 
 DECLARE @Documents TABLE(
 	DocumentID INT
 )
 
 INSERT INTO @Documents
-SELECT tsd.id
+SELECT DISTINCT tsd.id
 FROM tblShipmentDocument tsd
-INNER JOIN tblCargo tc ON tc.DeliveryNo=tsd.DeliveryNo
-WHERE tsd.[Status]=0 AND tc.GLABsID IS NOT NULL
+INNER JOIN tblCargo tc ON tc.DeliveryNo=tsd.DeliveryNo AND tc.TransportID=tsd.TransportID
+WHERE tsd.[Status]=0 AND ISNULL(tsd.DocumentStatus,0)<>-1 AND tc.GLABsID IS NOT NULL
 
 WHILE EXISTS(SELECT * FROM @Documents)
 BEGIN
@@ -1631,6 +1655,22 @@ INNER JOIN tblClientParams cp ON cp.SiteCode=p.SiteCode
 WHERE DocumentStatus=1 AND CheckOutAllow IS NULL AND p.CheckOutBlock=1 
 AND NOT EXISTS(
 SELECT * FROM @ProcessTable p2 WHERE p2.StationID=p.StationID AND ISNULL(p2.DocumentStatus,0)<>1 AND p2.DirectionFlg=1)
+AND NOT EXISTS(
+SELECT 1 FROM tblShipment ts_pl
+INNER JOIN tblCargo tc_pl ON tc_pl.TransportID=ts_pl.TransportID AND tc_pl.SourceSiteCode=ts_pl.SiteCode
+WHERE ts_pl.StationID=p.StationID
+  AND (
+      ISNULL(tc_pl.PackingListStatus,2)=0
+      OR EXISTS(
+          SELECT 1 FROM tblShipmentDocument sd_pl
+          WHERE sd_pl.TransportID=tc_pl.TransportID
+            AND sd_pl.DeliveryNo=tc_pl.DeliveryNo
+            AND sd_pl.DocCode=''PACKING_LIST''
+            AND ISNULL(sd_pl.Status,0)=0
+            AND ISNULL(sd_pl.DocumentStatus,0)<>-1
+      )
+  )
+)
 AND EXISTS(SELECT * FROM @ProcessTable pt2 WHERE pt2.StationID=p.StationID AND DirectionFlg=1)
 GROUP BY p.SiteCode,p.StationID
 

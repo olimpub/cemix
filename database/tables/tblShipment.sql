@@ -28,6 +28,10 @@ CREATE TABLE [dbo].[tblShipment](
 	[CheckOutAllow] [tinyint] NULL,
 	[HistoryFlg] [bit] NULL,
 	[SAPTemplateID] [int] NULL,
+	[BookingUserID] [varchar](50) NULL,
+	[BookingCreatedAt] [datetime] NULL,
+	[BookingMethod] [varchar](50) NULL,
+	[MeasuredNetWeight] [numeric](18, 3) NULL,
 PRIMARY KEY CLUSTERED 
 (
 	[id] ASC

@@ -3,7 +3,17 @@ SET ANSI_NULLS ON
 GO
 SET QUOTED_IDENTIFIER ON
 GO
-
+-- =============================================
+-- Description: Compute station statistics from tblShipmentHistory and save to tblShipmentStat
+-- Version History:
+-- v1.00 - Initial version
+-- v1.03 - 2026-11-18 - Feature 3 & Accurate Weight Statistics:
+--                      1) Persist BookingUserID, InternalBookingFlg, BookingCreatedAt, BookingMethod.
+--                      2) Prevent duplicate tblShipmentStat rows on merged transports (SELECT TOP 1 + DISTINCT TransportID).
+--                      3) Exclude cancelled/deleted cargos & items (Status NOT IN (-1, 3)) from weight & colli sums.
+--                      4) Compute exact proportional WeightPrepared (KG) from tblPickingItem (with remainder fallback).
+--                      5) Persist GLABs weighbridge MeasuredNetWeight and apply fallback when SAP cargo is absent or >60t blanket PO.
+-- =============================================
 CREATE PROCEDURE [dbo].[spSaveStationHistory](
 	@StationID VARCHAR(50)
 )
@@ -97,42 +107,130 @@ BEGIN
 		WHERE tsl.StationID = @StationID
 		  AND ISNULL(tsl.ExcludeFlg, 0) = 0;
 
-		-- Aggregate Outbound and Inbound Cargo metrics
-		DECLARE @ColliIn INT = 0, @WeightIn NUMERIC(18,3) = 0,
-				@ColliOut INT = 0, @WeightOut NUMERIC(18,3) = 0, @PackageOut SMALLINT = 0;
+		-- Aggregate Outbound and Inbound Cargo metrics (deduplicated across merged transports & excluding deleted cargos)
+		DECLARE @ColliIn           INT           = 0,
+				@WeightIn          NUMERIC(18,3) = 0,
+				@ColliOut          INT           = 0,
+				@WeightOut         NUMERIC(18,3) = 0,
+				@PackageOut        SMALLINT      = 0,
+				@WeightPrepared    NUMERIC(18,3) = 0,
+				@MeasuredNetWeight NUMERIC(18,3) = NULL,
+				@PrimaryTemplateID INT           = NULL;
+
+		DECLARE @StationTransports TABLE (
+			TransportID VARCHAR(100),
+			SiteCode    VARCHAR(10),
+			PRIMARY KEY (TransportID, SiteCode)
+		);
+
+		INSERT INTO @StationTransports (TransportID, SiteCode)
+		SELECT DISTINCT ts.TransportID, ts.SiteCode
+		FROM dbo.tblShipment ts
+		WHERE ts.StationID = @StationID
+		  AND ts.TransportID IS NOT NULL
+		  AND ts.SiteCode IS NOT NULL;
+
+		SELECT TOP 1
+			@MeasuredNetWeight = MAX(ts.MeasuredNetWeight) OVER (),
+			@PrimaryTemplateID = ts.SAPTemplateID
+		FROM dbo.tblShipment ts
+		WHERE ts.StationID = @StationID
+		ORDER BY ts.id ASC;
 
 		SELECT
 			@ColliOut   = ISNULL(SUM(tc.Colli), 0),
 			@WeightOut  = ISNULL(SUM(tc.Weight), 0),
 			@PackageOut = ISNULL(SUM(ci.PickedCount), 0)
-		FROM tblShipment ts
-		INNER JOIN tblCargo tc
-			ON tc.TransportID = ts.TransportID
-		   AND tc.SourceSiteCode = ts.SiteCode
+		FROM @StationTransports st
+		INNER JOIN dbo.tblCargo tc
+			ON tc.TransportID = st.TransportID
+		   AND tc.SourceSiteCode = st.SiteCode
 		OUTER APPLY (
 			SELECT COUNT(*) AS PickedCount
-			FROM tblCargoItem ci
+			FROM dbo.tblCargoItem ci
 			WHERE ci.DeliveryNo = tc.DeliveryNo
-			  AND ci.TransportID = ts.TransportID
+			  AND ci.TransportID = st.TransportID
 			  AND ci.PickingFlg = 1
+			  AND ISNULL(ci.SourceStatus, 0) NOT IN (-1, 3)
 		) ci
-		WHERE ts.StationID = @StationID;
+		WHERE ISNULL(tc.Status, 0) NOT IN (-1, 3);
 
 		SELECT
 			@ColliIn  = ISNULL(SUM(tc.Colli), 0),
 			@WeightIn = ISNULL(SUM(tc.Weight), 0)
-		FROM tblShipment ts
-		INNER JOIN tblCargo tc
-			ON tc.TransportID = ts.TransportID
-		   AND tc.DestinationSiteCode = ts.SiteCode
-		WHERE ts.StationID = @StationID;
+		FROM @StationTransports st
+		INNER JOIN dbo.tblCargo tc
+			ON tc.TransportID = st.TransportID
+		   AND tc.DestinationSiteCode = st.SiteCode
+		WHERE ISNULL(tc.Status, 0) NOT IN (-1, 3);
 
+		-- Weighbridge fallback for blanket PO inbound weights (>60,000 kg) or manual GLABs shipments without tblCargo
+		IF @WeightIn > 60000 AND ISNULL(@MeasuredNetWeight, 0) > 0
+		BEGIN
+			SET @WeightIn = @MeasuredNetWeight;
+		END
+		ELSE IF @WeightIn = 0 AND @WeightOut = 0 AND ISNULL(@MeasuredNetWeight, 0) > 0
+		BEGIN
+			IF ISNULL(@PrimaryTemplateID, 1) = 2
+				SET @WeightIn = @MeasuredNetWeight;
+			ELSE
+				SET @WeightOut = @MeasuredNetWeight;
+		END
+
+		-- Exact picked weight (WeightPrepared, in KG): prefer tablet tblPickingItem breakdown, else proportional remainder
+		IF OBJECT_ID('[dbo].[tblPickingItem]', 'U') IS NOT NULL
+		   AND EXISTS (SELECT 1 FROM dbo.tblPickingItem pi WHERE pi.StationID = @StationID AND pi.Qty > 0)
+		BEGIN
+			SELECT
+				@WeightPrepared = ISNULL(SUM(
+					CASE
+						WHEN ISNULL(ci.Qty, 0) > 0
+						THEN (pi.Qty / ci.Qty) * ISNULL(NULLIF(ci.GrossWeight, 0), ISNULL(ci.NetWeight, 0))
+						ELSE 0
+					END
+				), 0)
+			FROM dbo.tblPickingItem pi
+			INNER JOIN dbo.tblCargoItem ci ON ci.id = pi.CargoItemID
+			WHERE pi.StationID = @StationID
+			  AND pi.Qty > 0;
+		END
+		ELSE
+		BEGIN
+			SELECT
+				@WeightPrepared = ISNULL(SUM(
+					CASE
+						WHEN ISNULL(ci.Qty, 0) > 0 THEN
+							(
+								CASE
+									WHEN ISNULL(ci.PalletQty, 0) > 0 AND ci.Qty > ci.PalletQty AND (ci.Qty % ci.PalletQty) > 0
+									THEN (ci.Qty % ci.PalletQty)
+									ELSE ci.Qty
+								END / ci.Qty
+							) * ISNULL(NULLIF(ci.GrossWeight, 0), ISNULL(ci.NetWeight, 0))
+						ELSE 0
+					END
+				), 0)
+			FROM @StationTransports st
+			INNER JOIN dbo.tblCargo tc
+				ON tc.TransportID = st.TransportID
+			   AND tc.SourceSiteCode = st.SiteCode
+			INNER JOIN dbo.tblCargoItem ci
+				ON ci.TransportID = tc.TransportID
+			   AND ci.DeliveryNo = tc.DeliveryNo
+			WHERE ISNULL(tc.Status, 0) NOT IN (-1, 3)
+			  AND ISNULL(ci.SourceStatus, 0) NOT IN (-1, 3)
+			  AND ci.PickingFlg = 1;
+		END
+
+		-- Insert strictly 1 row per StationID (prevents double-counting when multiple transports are merged)
 		INSERT INTO tblShipmentStat (
 			SiteCode, StationID, ShipmentDate, Latency,
 			PickingTime, WaitingTime, LoadingTime, CheckOutTime,
-			ColliIn, WeightIn, ColliOut, WeightOut, PackagePrepared
+			ColliIn, WeightIn, ColliOut, WeightOut, PackagePrepared,
+			BookingUserID, InternalBookingFlg, BookingCreatedAt, BookingMethod,
+			WeightPrepared, MeasuredNetWeight
 		)
-		SELECT
+		SELECT TOP 1
 			ts.SiteCode,
 			ts.StationID,
 			@MinLoadingDate,
@@ -145,9 +243,25 @@ BEGIN
 			@WeightIn,
 			@ColliOut,
 			@WeightOut,
-			@PackageOut
+			@PackageOut,
+			ts.BookingUserID,
+			bu.InternalFlg,
+			ts.BookingCreatedAt,
+			ts.BookingMethod,
+			@WeightPrepared,
+			@MeasuredNetWeight
 		FROM tblShipment ts
-		WHERE ts.StationID = @StationID;
+		OUTER APPLY (
+			SELECT TOP 1 tu.InternalFlg
+			FROM dbo.tblUsers tu
+			WHERE tu.ProfileUserID = ts.BookingUserID
+			ORDER BY tu.id DESC
+		) bu
+		WHERE ts.StationID = @StationID
+		ORDER BY
+			CASE WHEN ts.BookingUserID IS NOT NULL THEN 0 ELSE 1 END,
+			CASE WHEN ts.BookingDate IS NOT NULL THEN 0 ELSE 1 END,
+			ts.id ASC;
 
 		UPDATE tblShipment
 		SET HistoryFlg = 1

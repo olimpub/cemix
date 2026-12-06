@@ -170,8 +170,12 @@ BEGIN
 		YEAR(tss.ShipmentDate) AS [Year],
 		ISNULL(wp.WeightPrep, 0) AS WeightPrepared
 	FROM tblShipmentStat tss
-	INNER JOIN tblShipment ts
-		ON ts.StationID = tss.StationID
+	OUTER APPLY (
+		SELECT TOP 1 s0.TransportID
+		FROM tblShipment s0
+		WHERE s0.StationID = tss.StationID
+		ORDER BY s0.id ASC
+	) ts
 	OUTER APPLY (
 		SELECT TOP 1 sl.UserID
 		FROM tblShipmentLog sl
@@ -187,15 +191,42 @@ BEGIN
 		ORDER BY sl.id ASC
 	) ldr
 	OUTER APPLY (
-		SELECT SUM(tci.GrossWeight) / 1000.0 AS WeightPrep
-		FROM tblCargo tc
-		INNER JOIN tblCargoItem tci
-			ON tci.DeliveryNo = tc.DeliveryNo
-		   AND tci.TransportID = tc.TransportID
-		WHERE tc.TransportID = ts.TransportID
-		  AND tci.PickingFlg = 1
+		SELECT
+			COALESCE(
+				tss.WeightPrepared / 1000.0,
+				(
+					SELECT SUM(
+						CASE
+							WHEN ISNULL(tci.Qty, 0) > 0 THEN
+								(
+									CASE
+										WHEN ISNULL(tci.PalletQty, 0) > 0 AND tci.Qty > tci.PalletQty AND (tci.Qty % tci.PalletQty) > 0
+										THEN (tci.Qty % tci.PalletQty)
+										ELSE tci.Qty
+									END / tci.Qty
+								) * ISNULL(NULLIF(tci.GrossWeight, 0), ISNULL(tci.NetWeight, 0))
+							ELSE 0
+						END
+					) / 1000.0
+					FROM (
+						SELECT DISTINCT s1.TransportID
+						FROM tblShipment s1
+						WHERE s1.StationID = tss.StationID
+					) st
+					INNER JOIN tblCargo tc
+						ON tc.TransportID = st.TransportID
+					   AND tc.SourceSiteCode = tss.SiteCode
+					INNER JOIN tblCargoItem tci
+						ON tci.DeliveryNo = tc.DeliveryNo
+					   AND tci.TransportID = tc.TransportID
+					WHERE ISNULL(tc.Status, 0) NOT IN (-1, 3)
+					  AND ISNULL(tci.SourceStatus, 0) NOT IN (-1, 3)
+					  AND tci.PickingFlg = 1
+				)
+			) AS WeightPrep
 	) wp
 	WHERE tss.ShipmentDate > ''2023-06-01''
+	  AND ts.TransportID IS NOT NULL
 	  AND NOT EXISTS (
 		  SELECT 1
 		  FROM tmpStat1 s1

@@ -1,0 +1,16 @@
+{
+  "name": "cemixware-pdf",
+  "version": "1.0.0",
+  "description": "Local Cemix Packing List A4 PDF Generator Service (HU / EN)",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js"
+  },
+  "engines": {
+    "node": ">=14.0.0"
+  },
+  "license": "MIT",
+  "dependencies": {
+    "pdfmake": "0.2.10"
+  }
+}

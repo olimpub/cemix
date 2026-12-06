@@ -28,6 +28,10 @@ CREATE TABLE [dbo].[tblCargo](
 	[SourceOperationsID] [varchar](50) NULL,
 	[DestinationOperationsID] [varchar](50) NULL,
 	[BorderCrossingID] [varchar](100) NULL,
+	[BuyerName] [nvarchar](300) NULL,
+	[BuyerAddress] [nvarchar](500) NULL,
+	[PackingListStatus] [smallint] NULL,
+	[PackingListTry] [smallint] NULL,
 PRIMARY KEY CLUSTERED 
 (
 	[id] ASC

@@ -13,6 +13,7 @@ using System.Net;
 using System.Text;
 using System.Xml;
 using System.IO;
+using System.Security.Cryptography;
 
 public partial class StoredProcedures
 {
@@ -262,5 +263,54 @@ public partial class StoredProcedures
             StatusDesc = ex.Message;
             RetMsg = ex.StackTrace;
         }
+    }
+
+    [Microsoft.SqlServer.Server.SqlFunction(IsDeterministic = false, IsPrecise = true)]
+    public static SqlString GeneratePdfApiJwt(SqlString apiKey, SqlString apiSecret, SqlString workspace, SqlInt32 expireSeconds)
+    {
+        if (apiKey.IsNull || apiSecret.IsNull || workspace.IsNull ||
+            string.IsNullOrWhiteSpace(apiKey.Value) || string.IsNullOrWhiteSpace(apiSecret.Value))
+        {
+            return SqlString.Null;
+        }
+
+        int ttl = (expireSeconds.IsNull || expireSeconds.Value <= 0) ? 300 : expireSeconds.Value;
+        long exp = DateTimeOffset.UtcNow.ToUnixTimeSeconds() + ttl;
+
+        string headerJson = "{\"alg\":\"HS256\",\"typ\":\"JWT\"}";
+        string payloadJson = "{\"iss\":\"" + EscapeJsonString(apiKey.Value) +
+                             "\",\"sub\":\"" + EscapeJsonString(workspace.Value) +
+                             "\",\"exp\":" + exp.ToString() + "}";
+
+        string headerEncoded = Base64UrlEncode(Encoding.UTF8.GetBytes(headerJson));
+        string payloadEncoded = Base64UrlEncode(Encoding.UTF8.GetBytes(payloadJson));
+        string unsignedToken = headerEncoded + "." + payloadEncoded;
+
+        byte[] keyBytes = Encoding.UTF8.GetBytes(apiSecret.Value);
+        byte[] messageBytes = Encoding.UTF8.GetBytes(unsignedToken);
+
+        using (var hmac = new HMACSHA256(keyBytes))
+        {
+            byte[] hashBytes = hmac.ComputeHash(messageBytes);
+            string signatureEncoded = Base64UrlEncode(hashBytes);
+            return new SqlString(unsignedToken + "." + signatureEncoded);
+        }
+    }
+
+    private static string Base64UrlEncode(byte[] input)
+    {
+        return Convert.ToBase64String(input)
+            .TrimEnd('=')
+            .Replace('+', '-')
+            .Replace('/', '_');
+    }
+
+    private static string EscapeJsonString(string value)
+    {
+        if (string.IsNullOrEmpty(value))
+        {
+            return "";
+        }
+        return value.Replace("\\", "\\\\").Replace("\"", "\\\"");
     }
 }

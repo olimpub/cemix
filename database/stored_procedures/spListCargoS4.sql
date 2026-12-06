@@ -11,6 +11,12 @@ CREATE PROCEDURE [dbo].[spListCargoS4](
 	@Page SMALLINT,
 	@SuccessFlg BIT OUT
 )
+/*
+Version 1.02
+1.02 : Include pickingLocations and pickingLocations.items on Status = 4, invoke spSyncStationPickingLocationsS4
+       for Packing List generation & Intercompany pallet visibility, widen @Filter to NVARCHAR(500),
+       and fix LastRunDate pagination overwrite on Page > 1 (2026/11/17)
+*/
 AS 
 BEGIN
 DECLARE @TransferType SMALLINT,
@@ -26,7 +32,7 @@ DECLARE @TransferType SMALLINT,
 		@ShipmentID VARCHAR(50),
 		@CargoID VARCHAR(50),
 		@RowID VARCHAR(50),
-		@Filter NVARCHAR(200),
+		@Filter NVARCHAR(500),
 		@LastRunDate VARCHAR(30),
 		@StatusName VARCHAR(30),
 		@LastRunDateInDateFormat DATETIME
@@ -74,7 +80,7 @@ BEGIN
 	END
 	IF(@Status=4)
 	BEGIN
-		SELECT @Filter='?include=cargoOperations,shipment&filter[documentation_status][current]='+@StatusName+'&filter[stage][current]=closed'--+'&filter[stage][createdAtMin]='+@LastRunDate 
+		SELECT @Filter='?include=cargoOperations,shipment,pickingLocations,pickingLocations.items&filter[documentation_status][current]='+@StatusName+'&filter[stage][current]=closed'--+'&filter[stage][createdAtMin]='+@LastRunDate 
 	END
 	IF(@Status=5)
 	BEGIN
@@ -427,6 +433,11 @@ BEGIN
 			FROM tblTransport tss INNER JOIN tblShipment ts ON ts.TransportID=tss.TransportNo
 			INNER JOIN 	@Admin adm ON adm.StationID=ts.StationID 
 
+			-- Sync mixed pallet assignments (Intercompany destination overrides + Packing List trigger)
+			EXECUTE [dbo].[spSyncStationPickingLocationsS4]
+				@SiteCode = @SiteCode,
+				@Msg      = @Msg;
+
 			INSERT INTO [dbo].[tblShipmentStatusQueue]
 						   ([StationID]
 						   ,[ActionDate]
@@ -599,18 +610,18 @@ BEGIN
 				PageNo SMALLINT '$.meta.pagination.pageTotal'
 			);
 					   
-			IF(@Page<>@MaxPage)
+			IF(@MaxPage>1)
 			BEGIN
-				SET @Page=@Page+1
-				--Loop for further pages
-				WHILE(@Page<=@MaxPage)
+				DECLARE @NextPage SMALLINT = 2
+				--Loop for further pages without mutating @Page so LastRunDate updates only after all pages finish
+				WHILE(@NextPage<=@MaxPage)
 				BEGIN
 					EXECUTE [dbo].[spListCargoS4]
 						@SiteCode=@SiteCode,
 						@Status=@Status,
-						@Page=@Page,
+						@Page=@NextPage,
 						@SuccessFlg=@SuccessFlg
-					SET @Page=@Page+1
+					SET @NextPage=@NextPage+1
 				END
 			END
 
@@ -620,16 +631,19 @@ END
 	INSERT INTO tblLog(SPName,Inparams,Outparams,Msg,SuccessFlg,ProcessID,TransferOut)
 	SELECT 'spListCargo','@SiteCode='+@SiteCode+',@Status='+CAST(@Status AS varchar(10))+',@Page='+CAST(@Page AS varchar(10)),'',@Msg,1,13,@TransferID
 	
-	IF EXISTS(SELECT * FROM tblShipmentStatusExecution sse WHERE sse.id=@Status AND sse.SiteCode=@SiteCode)
+	IF(@Page=1)
 	BEGIN
-		UPDATE sse
-		SET sse.LastRunDate=GETDATE()
-		FROM tblShipmentStatusExecution sse WHERE sse.id=@Status AND sse.SiteCode=@SiteCode
-	END
-	ELSE
-	BEGIN
-		INSERT INTO tblShipmentStatusExecution
-		SELECT @Status,@SiteCode,GETDATE()
+		IF EXISTS(SELECT * FROM tblShipmentStatusExecution sse WHERE sse.id=@Status AND sse.SiteCode=@SiteCode)
+		BEGIN
+			UPDATE sse
+			SET sse.LastRunDate=GETDATE()
+			FROM tblShipmentStatusExecution sse WHERE sse.id=@Status AND sse.SiteCode=@SiteCode
+		END
+		ELSE
+		BEGIN
+			INSERT INTO tblShipmentStatusExecution
+			SELECT @Status,@SiteCode,GETDATE()
+		END
 	END
 	SET @SuccessFlg=1
 END TRY

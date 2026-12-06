@@ -18,6 +18,12 @@ CREATE TABLE [dbo].[tblShipmentStat](
 	[ColliOut] [int] NULL,
 	[WeightOut] [numeric](18, 3) NULL,
 	[PackagePrepared] [smallint] NULL,
+	[BookingUserID] [varchar](50) NULL,
+	[InternalBookingFlg] [bit] NULL,
+	[BookingCreatedAt] [datetime] NULL,
+	[BookingMethod] [varchar](50) NULL,
+	[WeightPrepared] [numeric](18, 3) NULL,
+	[MeasuredNetWeight] [numeric](18, 3) NULL,
 PRIMARY KEY CLUSTERED 
 (
 	[id] ASC

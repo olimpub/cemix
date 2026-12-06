@@ -7,6 +7,10 @@ scripts/resend_failed_cargos_sanex_*.sql
 *.ndf
 *.bak
 
+# Local Secrets & Connection Configs
+*.local.json
+db_connection.local.json
+
 # Build Results & Binaries
 [Bb]in/
 [Oo]bj/
@@ -29,3 +33,19 @@ scripts/resend_failed_cargos_sanex_*.sql
 *.log
 *.tmp
 .aider*
+
+# Node.js / Python / Runtime Logs & Binaries in saprobot & cemixware
+node_modules/
+__pycache__/
+*.pyc
+saprobot/log/
+cemixware/**/logs/
+cemixware/infrastructure/metabase/
+cemixware/infrastructure/nginx-1.20.1/
+cemixware/application/test/
+cemixware/docker/sql-proxy/
+*.exe
+*.jar
+releases/*.zip
+releases/**/*.zip
+releases/EdgeAgents/

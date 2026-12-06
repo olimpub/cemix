@@ -28,6 +28,9 @@ CREATE TABLE [dbo].[tblCargoItem](
 	[NetWeight] [numeric](12, 3) NULL,
 	[GrossWeight] [numeric](12, 3) NULL,
 	[BatchFlg] [bit] NULL,
+	[EAN] [varchar](50) NULL,
+	[DestCodeOverride] [nvarchar](100) NULL,
+	[DestPalletComment] [nvarchar](500) NULL,
 PRIMARY KEY CLUSTERED 
 (
 	[id] ASC

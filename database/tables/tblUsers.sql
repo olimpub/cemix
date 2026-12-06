@@ -12,6 +12,8 @@ CREATE TABLE [dbo].[tblUsers](
 	[Email] [nvarchar](200) NULL,
 	[Position] [nvarchar](200) NULL,
 	[ReportFlg] [bit] NOT NULL,
+	[UserType] [varchar](50) NULL,
+	[InternalFlg] [bit] NULL,
 PRIMARY KEY CLUSTERED 
 (
 	[id] ASC

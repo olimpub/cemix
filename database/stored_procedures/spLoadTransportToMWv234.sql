@@ -1,22 +1,15 @@
-/****** Object:  StoredProcedure [dbo].[spLoadTransportToMWv234]    Script Date: 2026. 10. 13. 8:28:31 ******/
+/****** Object:  StoredProcedure [dbo].[spLoadTransportToMWv234]    Script Date: 2026. 11. 12. ******/
 SET ANSI_NULLS ON
 GO
 SET QUOTED_IDENTIFIER ON
 GO
 
-
-
-
-
-
-
-
-CREATE PROCEDURE [dbo].[spLoadTransportToMWv234](
+CREATE OR ALTER PROCEDURE [dbo].[spLoadTransportToMWv234](
 	@TransferID INT,
 	@SuccessFlg BIT OUT
 )
 /*
-Version 1.09
+Version 1.14
 
 1.01	:		Changed by Daniel Bakos, add SAPTemplateID to tblShipment on 2023/02/19
 1.02	:		Changed by Daniel Bakos, add PalletGrouping logic on 2023/12/12
@@ -28,11 +21,15 @@ Version 1.09
 1.08	:		Changed by Daniel Bakos, add BatchNo 2026/04/28
 1.09	:		Changed by Daniel Bakos, change intercompany shipment rule logic on 2026/05/05
 1.10	:		Changed by Antigravity AI, aggregate items by DeliveryNo and ItemCode, reuse existing ItemNo on update or generate synthetic stepped ItemNo for new items, update pallet code to 80000036 on 2026/10/15
+1.11	:		Changed by Antigravity AI, support all 10 S/4HANA pallet item codes in @PalletLogic and properly sum pallet quantities/weights per ItemCode across return delivery notes on 2026/11/02
+1.12	:		Changed by Antigravity AI, always sync tblCargo.StageNo when SAP renumbers route stages on modified IDOCs and use ISNULL-safe comparisons in tblCargo update on 2026/11/04
+1.13	:		Changed by Antigravity AI, HU <-> HR cross-border intercompany Site-to-Partner Transformation (single Hungarian GLABs station with "Gyárközi" rule, Status 9 only SAP writeback on HR -> HU) on 2026/11/12
+1.14	:		Changed by Antigravity AI, persist EAN on tblCargoItem and BuyerName / BuyerAddress (AG Sold-To) on tblCargo for Packing List PDF generation on 2026/11/17
 */
 AS
 BEGIN
 
-DECLARE @Msg NVARCHAR(MAX), @SourceFlg BIT, @TransportNo VARCHAR(30),@InterCompanyCnt INT
+DECLARE @Msg NVARCHAR(MAX), @SourceFlg BIT, @TransportNo VARCHAR(30), @InterCompanyCnt INT, @TotalCemixSitesCnt INT
 SET @SourceFlg=NULL
 
 IF EXISTS(SELECT * FROM [dbo].[tblTransferTransport] ttd 
@@ -49,21 +46,18 @@ BEGIN
 	END
 END
 
-
-
 IF(@SourceFlg IS NULL)
 BEGIN
 	SET @SuccessFlg=0
 	RETURN;
 END
 
-
-
 BEGIN TRY
  --Define Intercompany logic
 DECLARE @Intercompany TABLE(
 	PartnerCode VARCHAR(50),
-	SiteCode VARCHAR(10)
+	SiteCode VARCHAR(10),
+	ActiveFlg BIT
 )
 IF(@SourceFlg=1)
 BEGIN
@@ -86,17 +80,24 @@ END
 
 
 UPDATE s
-SET s.SiteCode=cp.SiteCode
+SET s.SiteCode=cp.SiteCode,
+	s.ActiveFlg=ISNULL(cp.ActiveFlg, 0)
 FROM @Intercompany s INNER JOIN tblClientParams cp
 ON s.PartnerCode=cp.SiteCode
 
 UPDATE s
-SET s.SiteCode=cp.SiteCode
+SET s.SiteCode=cp.SiteCode,
+	s.ActiveFlg=ISNULL(cp.ActiveFlg, 0)
 FROM @Intercompany s INNER JOIN tblClientParams cp
 ON s.PartnerCode=cp.WHCode
 WHERE s.SiteCode IS NULL
 
-SELECT @InterCompanyCnt=COUNT(DISTINCT SiteCode) FROm @Intercompany
+-- @InterCompanyCnt = active GLABs sites (2 for HU->HU, 1 for HU<->HR)
+-- @TotalCemixSitesCnt = all Cemix plants incl. inactive CRO sites (2 for HU->HU and HU<->HR, 1 otherwise)
+SELECT 
+	@InterCompanyCnt = COUNT(DISTINCT CASE WHEN ActiveFlg = 1 THEN SiteCode END),
+	@TotalCemixSitesCnt = COUNT(DISTINCT SiteCode)
+FROM @Intercompany
 
 DECLARE @tblTransport TABLE(
 	[TransportNo] [varchar](100) NOT NULL,
@@ -139,7 +140,7 @@ DECLARE @tblTransport TABLE(
 				ttd.DriverName, --DriverName
 				ttd.DriverPhone, --DriverPhone
 				[dbo].[fnGetCarrierCode](ttd.OrganizerCode,ttd.PlantCode), --OrganizerID
-				ttd.TransportNo2 --CASE WHEN LEFT(ttd.TransportNo2,2)='00' THEN ttd.TransportNo2 ELSE '00'+ttd.TransportNo2 END --MergeTransportNo
+				ttd.TransportNo2 --MergeTransportNo
 		FROM [dbo].[tblTransferTransport] ttd 
 		WHERE ttd.TransferID=@TransferID
 	END
@@ -167,7 +168,7 @@ DECLARE @tblTransport TABLE(
 				NULL, --DelegateFlg
 				NULL, --DriverPhone
 				[dbo].[fnGetCarrierCode](ttd.OrganizerCode,ttd.PlantCode), --OrganizerID
-				ttd.TransportNo2 --   CASE WHEN LEFT(ttd.TransportNo2,2)='00' THEN ttd.TransportNo2 ELSE '00'+ttd.TransportNo2 END --MergeTransportNo
+				ttd.TransportNo2 --MergeTransportNo
 			FROM [dbo].[tblTransferTransportArchive] ttd 
 			WHERE ttd.TransferID=@TransferID
 	END
@@ -210,12 +211,21 @@ DECLARE @tblTransport TABLE(
 		SELECT 
 			ttt.TransportNo,
 			[dbo].[fnGetServiceLevel](ttt.[Priority],ss.SiteCode),
-			CASE WHEN @InterCompanyCnt>1 THEN [dbo].[fnGetIntercompanyShipmentRule](ttt.ShipmentType,SiteCode) ELSE [dbo].[fnGetShipmentRule](ttt.ShipmentType,SiteCode) END,
-			[dbo].[fnGetLatestPickupDate](@TransferID,SiteCode),
+			CASE WHEN @TotalCemixSitesCnt>1 THEN [dbo].[fnGetIntercompanyShipmentRule](ttt.ShipmentType,ss.SiteCode) ELSE [dbo].[fnGetShipmentRule](ttt.ShipmentType,ss.SiteCode) END,
+			ISNULL([dbo].[fnGetLatestPickupDate](@TransferID,ss.SiteCode), CASE WHEN ttt.PlantCode = ss.SiteCode THEN [dbo].[fnConvertToDatetime](ttt.TransportDate) END),
 			ss.SiteCode,
-			CASE WHEN @InterCompanyCnt>1 AND ttt.[PlantCode]= ss.SiteCode THEN  [dbo].[fnGetSAPTemplateID](ttt.ShipmentType,SiteCode)
-				 WHEN @InterCompanyCnt>1 AND ttt.[PlantCode]<> ss.SiteCode THEN  (SELECT sst.id FROM [dbo].[tblShipmentStatusTemplate] sst WHERE sst.InterCompanyUnloadFlg=1)
-				 ELSE [dbo].[fnGetSAPTemplateID](ttt.ShipmentType,SiteCode)
+			CASE WHEN @InterCompanyCnt>1 AND ttt.[PlantCode]= ss.SiteCode THEN [dbo].[fnGetSAPTemplateID](ttt.ShipmentType,ss.SiteCode)
+				 WHEN @InterCompanyCnt>1 AND ttt.[PlantCode]<> ss.SiteCode THEN (SELECT sst.id FROM [dbo].[tblShipmentStatusTemplate] sst WHERE sst.InterCompanyUnloadFlg=1)
+				 WHEN EXISTS (
+					SELECT 1
+					FROM [dbo].[tblTransferTransportStage] stg
+					INNER JOIN [dbo].[tblClientParams] cp_in
+						ON (cp_in.SiteCode = stg.PartnerCodeFrom OR cp_in.WHCode = stg.PartnerCodeFrom)
+					   AND ISNULL(cp_in.ActiveFlg, 0) = 0
+					WHERE stg.TransferID = @TransferID
+					  AND stg.SiteIDTo = ss.SiteCode
+				 ) THEN (SELECT sst.id FROM [dbo].[tblShipmentStatusTemplate] sst WHERE sst.InterCompanyUnloadFlg=1)
+				 ELSE [dbo].[fnGetSAPTemplateID](ttt.ShipmentType,ss.SiteCode)
 				 END
 		FROM tblTransferTransport ttt 
 		CROSS APPLY @Sites ss
@@ -247,19 +257,28 @@ DECLARE @tblTransport TABLE(
 		SELECT 
 			ttt.TransportNo,
 			[dbo].[fnGetServiceLevel](ttt.[Priority],ss.SiteCode),
-			CASE WHEN @InterCompanyCnt>1 THEN [dbo].[fnGetIntercompanyShipmentRule](ttt.ShipmentType,SiteCode) ELSE [dbo].[fnGetShipmentRule](ttt.ShipmentType,SiteCode) END,
-			[dbo].[fnGetLatestPickupDate](@TransferID,SiteCode),
+			CASE WHEN @TotalCemixSitesCnt>1 THEN [dbo].[fnGetIntercompanyShipmentRule](ttt.ShipmentType,ss.SiteCode) ELSE [dbo].[fnGetShipmentRule](ttt.ShipmentType,ss.SiteCode) END,
+			ISNULL([dbo].[fnGetLatestPickupDate](@TransferID,ss.SiteCode), CASE WHEN ttt.PlantCode = ss.SiteCode THEN [dbo].[fnConvertToDatetime](ttt.TransportDate) END),
 			ss.SiteCode,
-			CASE WHEN @InterCompanyCnt>1 AND ttt.[PlantCode]= ss.SiteCode THEN  [dbo].[fnGetSAPTemplateID](ttt.ShipmentType,SiteCode)
-				 WHEN @InterCompanyCnt>1 AND ttt.[PlantCode]<> ss.SiteCode THEN  (SELECT sst.id FROM [dbo].[tblShipmentStatusTemplate] sst WHERE sst.InterCompanyUnloadFlg=1)
-				 ELSE [dbo].[fnGetSAPTemplateID](ttt.ShipmentType,SiteCode)
+			CASE WHEN @InterCompanyCnt>1 AND ttt.[PlantCode]= ss.SiteCode THEN [dbo].[fnGetSAPTemplateID](ttt.ShipmentType,ss.SiteCode)
+				 WHEN @InterCompanyCnt>1 AND ttt.[PlantCode]<> ss.SiteCode THEN (SELECT sst.id FROM [dbo].[tblShipmentStatusTemplate] sst WHERE sst.InterCompanyUnloadFlg=1)
+				 WHEN EXISTS (
+					SELECT 1
+					FROM [dbo].[tblTransferTransportStageArchive] stg
+					INNER JOIN [dbo].[tblClientParams] cp_in
+						ON (cp_in.SiteCode = stg.PartnerCodeFrom OR cp_in.WHCode = stg.PartnerCodeFrom)
+					   AND ISNULL(cp_in.ActiveFlg, 0) = 0
+					WHERE stg.TransferID = @TransferID
+					  AND stg.SiteIDTo = ss.SiteCode
+				 ) THEN (SELECT sst.id FROM [dbo].[tblShipmentStatusTemplate] sst WHERE sst.InterCompanyUnloadFlg=1)
+				 ELSE [dbo].[fnGetSAPTemplateID](ttt.ShipmentType,ss.SiteCode)
 				 END
 		FROM tblTransferTransportArchive ttt 
 		CROSS APPLY @Sites ss
 		WHERE ttt.TransferID=@TransferID AND ss.SiteCode IS NOT NULL
 	END
 
-		DECLARE @tblCargo TABLE(
+	DECLARE @tblCargo TABLE(
 		[DeliveryNo] [varchar](100) NOT NULL,
 		[Weight] [numeric](12,2) NOT NULL,
 		[Colli] [smallint] NOT NULL,
@@ -273,28 +292,10 @@ DECLARE @tblTransport TABLE(
 		[ContactInfo] [nvarchar](300) NULL,
 		[ContactPhone] [varchar](500) NULL,
 		[Direction] [bit] NULL,
-		[StageNo] [nvarchar](300) NULL
-		)
-		/*
-		SELECT
-			ttd.DeliveryNo,
-			ttd.Weight,
-			0, --Caluclate later on
-			ttd.Comment,
-			[dbo].[fnConvertToDate](ttd.DeliveryDate),
-			[dbo].[fnConvertToDatetime](ttd.PickupDate),
-			CASE ttd.Direction WHEN 1 THEN ttd.SiteID ELSE [dbo].[fnGetSiteCode](ttd.PartnerCode) END,
-			CASE ttd.Direction WHEN 1 THEN [dbo].[fnGetSiteID](tt.PlantCode) ELSE [dbo].[fnGetPartnerCode](ttd.PartnerCode,ttd.SiteID) END,
-			CASE ttd.Direction WHEN 0 THEN ttd.SiteID ELSE [dbo].[fnGetSiteCode](ttd.PartnerCode) END,
-			CASE ttd.Direction WHEN 0 THEN [dbo].[fnGetSiteID](tt.PlantCode) ELSE [dbo].[fnGetPartnerCode](ttd.PartnerCode,ttd.SiteID) END,
-			ttd.ContactInfo,
-			ttd.PartnerPhone,
-			ttd.Direction,
-			ttd.StageNo
-		FROM tblTransferTransportDelivery ttd 
-		INNER JOIN tblTransferTransport tt ON tt.TransferID=ttd.TransferID
-		WHERE ttd.TransferID=@TransferID
-		*/
+		[StageNo] [nvarchar](300) NULL,
+		[BuyerName] [nvarchar](300) NULL,
+		[BuyerAddress] [nvarchar](500) NULL
+	)
 
 	IF(@SourceFlg=1)
 	BEGIN
@@ -312,23 +313,32 @@ DECLARE @tblTransport TABLE(
 			[ContactInfo],
 			[ContactPhone],
 			[Direction],
-			[StageNo]
+			[StageNo],
+			[BuyerName],
+			[BuyerAddress]
 		)
 		SELECT
 			ttd.DeliveryNo,
 			ttd.Weight,
-			0, --Caluclate later on
+			0, --Calculate later on
 			ttd.Comment,
 			[dbo].[fnConvertToDate](ttd.DeliveryDate),
 			[dbo].[fnConvertToDatetime](ttd.PickupDate),
 			CASE ttd.Direction WHEN 1 THEN ttd.SiteID ELSE [dbo].[fnGetSiteCode](ttd.PartnerCode) END,
-			CASE ttd.Direction WHEN 1 THEN [dbo].[fnGetSiteID](tt.PlantCode) ELSE [dbo].[fnGetPartnerCode](ttd.PartnerCode,ttd.SiteID) END,
+			CASE ttd.Direction WHEN 1 THEN ISNULL([dbo].[fnGetSiteID](ttd.SiteID), [dbo].[fnGetSiteID](tt.PlantCode)) ELSE [dbo].[fnGetPartnerCode](ttd.PartnerCode,ttd.SiteID) END,
 			CASE ttd.Direction WHEN 0 THEN ttd.SiteID ELSE [dbo].[fnGetSiteCode](ttd.PartnerCode) END,
-			CASE ttd.Direction WHEN 0 THEN [dbo].[fnGetSiteID](tt.PlantCode) ELSE [dbo].[fnGetPartnerCode](ttd.PartnerCode,ttd.SiteID) END,
+			CASE ttd.Direction WHEN 0 THEN ISNULL([dbo].[fnGetSiteID](ttd.SiteID), [dbo].[fnGetSiteID](tt.PlantCode)) ELSE [dbo].[fnGetPartnerCode](ttd.PartnerCode,ttd.SiteID) END,
 			ttd.ContactInfo,
 			ttd.PartnerPhone,
 			ttd.Direction,
-			ttd.StageNo
+			ttd.StageNo,
+			ISNULL(NULLIF(LTRIM(RTRIM(ttd.OrganizerName)),''), ttd.PartnerName),
+			LEFT(LTRIM(RTRIM(
+				CASE WHEN NULLIF(LTRIM(RTRIM(ttd.OrganizerName)),'') IS NOT NULL
+					 THEN ISNULL(ttd.OrganizerZIP + ' ', '') + ISNULL(ttd.OrganizerCity + ', ', '') + ISNULL(ttd.OrganizerAddress, '')
+					 ELSE ISNULL(ttd.PartnerZIP + ' ', '') + ISNULL(ttd.PartnerCity + ', ', '') + ISNULL(ttd.PartnerAddress, '')
+				END
+			)), 500)
 		FROM tblTransferTransportDelivery ttd 
 		INNER JOIN tblTransferTransport tt ON tt.TransferID=ttd.TransferID
 		WHERE ttd.TransferID=@TransferID
@@ -349,23 +359,32 @@ DECLARE @tblTransport TABLE(
 			[ContactInfo],
 			[ContactPhone],
 			[Direction],
-			[StageNo]
+			[StageNo],
+			[BuyerName],
+			[BuyerAddress]
 		)
 		SELECT
 			ttd.DeliveryNo,
 			ttd.Weight,
-			0, --Caluclate later on
+			0, --Calculate later on
 			ttd.Comment,
 			[dbo].[fnConvertToDate](ttd.DeliveryDate),
 			[dbo].[fnConvertToDatetime](ttd.PickupDate),
-			ttd.SiteID,
-			CASE ttd.Direction WHEN 1 THEN [dbo].[fnGetSiteID](tt.PlantCode) ELSE [dbo].[fnGetPartnerCode](ttd.PartnerCode,ttd.SiteID) END,
-			[dbo].[fnGetSiteCode](ttd.PartnerCode),
-			CASE ttd.Direction WHEN 0 THEN [dbo].[fnGetSiteID](tt.PlantCode) ELSE [dbo].[fnGetPartnerCode](ttd.PartnerCode,ttd.SiteID) END,
+			CASE ttd.Direction WHEN 1 THEN ttd.SiteID ELSE [dbo].[fnGetSiteCode](ttd.PartnerCode) END,
+			CASE ttd.Direction WHEN 1 THEN ISNULL([dbo].[fnGetSiteID](ttd.SiteID), [dbo].[fnGetSiteID](tt.PlantCode)) ELSE [dbo].[fnGetPartnerCode](ttd.PartnerCode,ttd.SiteID) END,
+			CASE ttd.Direction WHEN 0 THEN ttd.SiteID ELSE [dbo].[fnGetSiteCode](ttd.PartnerCode) END,
+			CASE ttd.Direction WHEN 0 THEN ISNULL([dbo].[fnGetSiteID](ttd.SiteID), [dbo].[fnGetSiteID](tt.PlantCode)) ELSE [dbo].[fnGetPartnerCode](ttd.PartnerCode,ttd.SiteID) END,
 			ttd.ContactInfo,
 			ttd.PartnerPhone,
 			ttd.Direction,
-			ttd.StageNo
+			ttd.StageNo,
+			ISNULL(NULLIF(LTRIM(RTRIM(ttd.OrganizerName)),''), ttd.PartnerName),
+			LEFT(LTRIM(RTRIM(
+				CASE WHEN NULLIF(LTRIM(RTRIM(ttd.OrganizerName)),'') IS NOT NULL
+					 THEN ISNULL(ttd.OrganizerZIP + ' ', '') + ISNULL(ttd.OrganizerCity + ', ', '') + ISNULL(ttd.OrganizerAddress, '')
+					 ELSE ISNULL(ttd.PartnerZIP + ' ', '') + ISNULL(ttd.PartnerCity + ', ', '') + ISNULL(ttd.PartnerAddress, '')
+				END
+			)), 500)
 		FROM tblTransferTransportDeliveryArchive ttd 
 		INNER JOIN tblTransferTransportArchive tt ON tt.TransferID=ttd.TransferID
 		WHERE ttd.TransferID=@TransferID
@@ -384,12 +403,12 @@ DECLARE @tblTransport TABLE(
 	-- Deduplicate existing tblCargoItem records if any duplicates exist for this transport
 	;WITH Dups AS (
 		SELECT 
-			id, DeliveryNo, ItemCode, ItemNo, SourceGLABsID, SourceStatus,
+			id, DeliveryNo, ItemCode, ItemNo, SourceGLABsID, SourceStatus, DestinationGLABsID, DestinationStatus,
 			ROW_NUMBER() OVER(
 				PARTITION BY DeliveryNo, ItemCode 
 				ORDER BY 
-					CASE WHEN SourceGLABsID IS NOT NULL THEN 0 ELSE 1 END,
-					CASE WHEN SourceStatus NOT IN (-1, 3) THEN 0 ELSE 1 END,
+					CASE WHEN SourceGLABsID IS NOT NULL OR DestinationGLABsID IS NOT NULL THEN 0 ELSE 1 END,
+					CASE WHEN ISNULL(SourceStatus, 0) NOT IN (-1, 3) AND ISNULL(DestinationStatus, 0) NOT IN (-1, 3) THEN 0 ELSE 1 END,
 					id ASC
 			) AS rn
 		FROM tblCargoItem
@@ -397,17 +416,17 @@ DECLARE @tblTransport TABLE(
 	)
 	DELETE FROM tblCargoItem
 	WHERE id IN (
-		SELECT id FROM Dups WHERE rn > 1 AND SourceGLABsID IS NULL
+		SELECT id FROM Dups WHERE rn > 1 AND SourceGLABsID IS NULL AND DestinationGLABsID IS NULL
 	);
 
 	;WITH Dups AS (
 		SELECT 
-			id, DeliveryNo, ItemCode, ItemNo, SourceGLABsID, SourceStatus,
+			id, DeliveryNo, ItemCode, ItemNo, SourceGLABsID, SourceStatus, DestinationGLABsID, DestinationStatus,
 			ROW_NUMBER() OVER(
 				PARTITION BY DeliveryNo, ItemCode 
 				ORDER BY 
-					CASE WHEN SourceGLABsID IS NOT NULL THEN 0 ELSE 1 END,
-					CASE WHEN SourceStatus NOT IN (-1, 3) THEN 0 ELSE 1 END,
+					CASE WHEN SourceGLABsID IS NOT NULL OR DestinationGLABsID IS NOT NULL THEN 0 ELSE 1 END,
+					CASE WHEN ISNULL(SourceStatus, 0) NOT IN (-1, 3) AND ISNULL(DestinationStatus, 0) NOT IN (-1, 3) THEN 0 ELSE 1 END,
 					id ASC
 			) AS rn
 		FROM tblCargoItem
@@ -417,7 +436,10 @@ DECLARE @tblTransport TABLE(
 	SET tci.SourceStatus = -1, tci.DestinationStatus = -1
 	FROM tblCargoItem tci
 	INNER JOIN Dups d ON d.id = tci.id
-	WHERE d.rn > 1 AND tci.SourceGLABsID IS NOT NULL AND tci.SourceStatus NOT IN (-1, 3);
+	WHERE d.rn > 1
+	  AND (tci.SourceGLABsID IS NOT NULL OR tci.DestinationGLABsID IS NOT NULL)
+	  AND ISNULL(tci.SourceStatus, 0) NOT IN (-1, 3)
+	  AND ISNULL(tci.DestinationStatus, 0) NOT IN (-1, 3);
 
 	DECLARE @tblCargoItem TABLE(
 		[DeliveryNo] [varchar](100) NOT NULL,
@@ -435,7 +457,8 @@ DECLARE @tblTransport TABLE(
 		[NetWeight] [numeric](12,3) NULL,
 		[GrossWeight] [numeric](12,3) NULL,
 		[CopyFlg] [bit] NULL,
-		[BatchFlg] [bit] NULL
+		[BatchFlg] [bit] NULL,
+		[EAN] [varchar](50) NULL
 	)
 
 	DECLARE @tblCargoItemCopy TABLE(
@@ -455,7 +478,8 @@ DECLARE @tblTransport TABLE(
 		[NetWeight] [numeric](12,3) NULL,
 		[GrossWeight] [numeric](12,3) NULL,
 		[CopyFlg] [bit] NULL,
-		[BatchFlg] [bit] NULL
+		[BatchFlg] [bit] NULL,
+		[EAN] [varchar](50) NULL
 	)
 
 	DECLARE @AggregatedDeliveryItems TABLE (
@@ -471,14 +495,15 @@ DECLARE @tblTransport TABLE(
 		[GrossWeight] [numeric](12,3) NULL,
 		[BatchFlg] [bit] NULL,
 		[Comment] [nvarchar](500) NULL,
-		[MinItemNo] [varchar](10) NULL
+		[MinItemNo] [varchar](10) NULL,
+		[EAN] [varchar](50) NULL
 	)
 
 	IF(@SourceFlg=1)
 	BEGIN
 		INSERT INTO @AggregatedDeliveryItems (
 			DeliveryNo, ItemCode, ItemName, OrderNo, Qty, QtyUnit,
-			PalletQty, StockQty, NetWeight, GrossWeight, BatchFlg, Comment, MinItemNo
+			PalletQty, StockQty, NetWeight, GrossWeight, BatchFlg, Comment, MinItemNo, EAN
 		)
 		SELECT 
 			tdi.DeliveryNo,
@@ -525,7 +550,8 @@ DECLARE @tblTransport TABLE(
 					)
 				ELSE ''
 			END,
-			MIN(tdi.ItemNo)
+			MIN(tdi.ItemNo),
+			MAX(NULLIF(LTRIM(RTRIM(tdi.EAN)), ''))
 		FROM tblTransferTransportDeliveryItem tdi
 		WHERE tdi.TransferID = @TransferID
 		  AND tdi.Qty > 0
@@ -535,7 +561,7 @@ DECLARE @tblTransport TABLE(
 	BEGIN
 		INSERT INTO @AggregatedDeliveryItems (
 			DeliveryNo, ItemCode, ItemName, OrderNo, Qty, QtyUnit,
-			PalletQty, StockQty, NetWeight, GrossWeight, BatchFlg, Comment, MinItemNo
+			PalletQty, StockQty, NetWeight, GrossWeight, BatchFlg, Comment, MinItemNo, EAN
 		)
 		SELECT 
 			tdi.DeliveryNo,
@@ -582,7 +608,8 @@ DECLARE @tblTransport TABLE(
 					)
 				ELSE ''
 			END,
-			MIN(tdi.ItemNo)
+			MIN(tdi.ItemNo),
+			MAX(NULLIF(LTRIM(RTRIM(tdi.EAN)), ''))
 		FROM tblTransferTransportDeliveryItemArchive tdi
 		WHERE tdi.TransferID = @TransferID
 		  AND tdi.Qty > 0
@@ -604,6 +631,7 @@ DECLARE @tblTransport TABLE(
 			adi.BatchFlg,
 			adi.Comment,
 			adi.MinItemNo,
+			adi.EAN,
 			ExistingItemNo = (
 				SELECT TOP 1 tci.ItemNo 
 				FROM tblCargoItem tci 
@@ -611,8 +639,8 @@ DECLARE @tblTransport TABLE(
 				  AND tci.ItemCode = adi.ItemCode 
 				  AND tci.TransportID = @TransportID
 				ORDER BY 
-					CASE WHEN tci.SourceGLABsID IS NOT NULL THEN 0 ELSE 1 END,
-					CASE WHEN ISNULL(tci.SourceStatus, 0) NOT IN (-1, 3) THEN 0 ELSE 1 END,
+					CASE WHEN tci.SourceGLABsID IS NOT NULL OR tci.DestinationGLABsID IS NOT NULL THEN 0 ELSE 1 END,
+					CASE WHEN ISNULL(tci.SourceStatus, 0) NOT IN (-1, 3) AND ISNULL(tci.DestinationStatus, 0) NOT IN (-1, 3) THEN 0 ELSE 1 END,
 					tci.id ASC
 			),
 			BaseNo = ISNULL((
@@ -636,7 +664,7 @@ DECLARE @tblTransport TABLE(
 	INSERT INTO @tblCargoItem (
 		[DeliveryNo], [ItemNo], [ItemCode], [ItemName], [OrderNo],
 		[Qty], [QtyUnit], [QtyUnitID], [PalletQty], [PickingFlg],
-		[Comment], [StockQty], [NetWeight], [GrossWeight], [CopyFlg], [BatchFlg]
+		[Comment], [StockQty], [NetWeight], [GrossWeight], [CopyFlg], [BatchFlg], [EAN]
 	)
 	SELECT 
 		m.DeliveryNo,
@@ -660,7 +688,8 @@ DECLARE @tblTransport TABLE(
 		m.NetWeight,
 		m.GrossWeight,
 		0 AS CopyFlg,
-		m.BatchFlg
+		m.BatchFlg,
+		m.EAN
 	FROM ItemMapping m;
 
 	--Update Collidata
@@ -672,15 +701,12 @@ DECLARE @tblTransport TABLE(
 	SET t.Colli=1
 	FROM @tblCargo t
 	WHERE t.Colli=0
-	/*
-	SELECT * FROm @tblTransport
-	SELECT * FROM @tblShipment
-	SELECT * FROM @tblCargo
-	SELECT * FROM @tblCargoItem
-	*/
+
 	SELECT * FROM @tblCargo
 
-	--DECLARE Raklap logic
+	-- =========================================================================
+	-- Raklap-visszaszállítások összegzése (@PalletLogic)
+	-- =========================================================================
 	DECLARE @PalletLogic TABLE(
 		PartnerID VARCHAR(100),
 		DeliveryCnt SMALLINT,
@@ -690,19 +716,79 @@ DECLARE @tblTransport TABLE(
 	)
 
 	DECLARE @tmpTransportNo VARCHAR(50)
-	SELECT TOP 1 @tmpTransportNo= TransportNo FROM @tblTransport
+	SELECT TOP 1 @tmpTransportNo = TransportNo FROM @tblTransport
 
-	INSERT INTO @PalletLogic(PartnerID,DeliveryCnt,DeliveryNo,PalletNo,SrcDeliveryNo)
-	SELECT tc.SourcePartnerID,COUNT(DISTINCT tci.DeliveryNo),@tmpTransportNo+LEFT(tc.SourcePartnerID,2)+RIGHT(tc.SourcePartnerID,2),SUM(tci.Qty), MIN(tc.DeliveryNo) 
+	INSERT INTO @PalletLogic(PartnerID, DeliveryCnt, DeliveryNo, PalletNo, SrcDeliveryNo)
+	SELECT 
+		tc.SourcePartnerID,
+		COUNT(DISTINCT tci.DeliveryNo),
+		@tmpTransportNo + LEFT(tc.SourcePartnerID, 2) + RIGHT(tc.SourcePartnerID, 2),
+		SUM(tci.Qty),
+		MIN(tc.DeliveryNo) 
 	FROM @tblCargo tc 
-	INNER JOIN @tblCargoItem tci ON tci.DeliveryNo=tc.DeliveryNo
-	WHERE (tci.ItemCode IN ('80000036', 'K00890000') OR EXISTS (SELECT 1 FROM tblXrefExceptions xe WHERE xe.ExType = 'PalletItemCode' AND xe.ExValue = tci.ItemCode)) 
-	  AND tc.Direction=0
+	INNER JOIN @tblCargoItem tci ON tci.DeliveryNo = tc.DeliveryNo
+	WHERE (
+		tci.ItemCode IN (
+			'40000277', '40000278', '40000279', '40000280', '40000281',
+			'70000003', '70000004', '70000005', '70000006', '80000036', 'K00890000'
+		)
+		OR EXISTS (
+			SELECT 1 FROM tblXrefExceptions xe 
+			WHERE xe.ExType = 'PalletItemCode' AND xe.ExValue = tci.ItemCode
+		)
+	) 
+	  AND tc.Direction = 0
 	GROUP BY tc.SourcePartnerID
 
-	DELETE FROM @PalletLogic WHERE DeliveryCnt=1
+	DELETE FROM @PalletLogic WHERE DeliveryCnt <= 1
 
-	--------------------------
+	-- Aggregate pallet items per (Merged DeliveryNo, ItemCode) with distinct ItemNo
+	;WITH PalletAgg AS (
+		SELECT 
+			pl.DeliveryNo,
+			tci.ItemCode,
+			MAX(tci.ItemName) AS ItemName,
+			SUM(tci.Qty) AS SumQty,
+			MAX(tci.QtyUnit) AS QtyUnit,
+			MAX(tci.QtyUnitID) AS QtyUnitID,
+			SUM(tci.Qty) AS SumPalletQty,
+			MAX(CAST(tci.PickingFlg AS INT)) AS MaxPickingFlg,
+			MAX(tci.Comment) AS MaxComment,
+			MAX(tci.StockQty) AS MaxStockQty,
+			SUM(ISNULL(tci.NetWeight, 0)) AS SumNetWeight,
+			SUM(ISNULL(tci.GrossWeight, 0)) AS SumGrossWeight,
+			MAX(CAST(tci.BatchFlg AS INT)) AS MaxBatchFlg,
+			ExistingItemNo = (
+				SELECT TOP 1 existing.ItemNo
+				FROM tblCargoItem existing
+				WHERE existing.DeliveryNo = pl.DeliveryNo
+				  AND existing.ItemCode = tci.ItemCode
+				  AND existing.TransportID = @TransportID
+				ORDER BY 
+					CASE WHEN existing.SourceGLABsID IS NOT NULL OR existing.DestinationGLABsID IS NOT NULL THEN 0 ELSE 1 END,
+					CASE WHEN ISNULL(existing.SourceStatus, 0) NOT IN (-1, 3) AND ISNULL(existing.DestinationStatus, 0) NOT IN (-1, 3) THEN 0 ELSE 1 END,
+					existing.id ASC
+			),
+			SeqNo = ROW_NUMBER() OVER (
+				PARTITION BY pl.DeliveryNo
+				ORDER BY tci.ItemCode ASC
+			)
+		FROM @tblCargo tc 
+		INNER JOIN @tblCargoItem tci ON tci.DeliveryNo = tc.DeliveryNo
+		INNER JOIN @PalletLogic pl ON pl.PartnerID = tc.SourcePartnerID
+		WHERE tc.Direction = 0
+		  AND (
+			  tci.ItemCode IN (
+				  '40000277', '40000278', '40000279', '40000280', '40000281',
+				  '70000003', '70000004', '70000005', '70000006', '80000036', 'K00890000'
+			  )
+			  OR EXISTS (
+				  SELECT 1 FROM tblXrefExceptions xe 
+				  WHERE xe.ExType = 'PalletItemCode' AND xe.ExValue = tci.ItemCode
+			  )
+		  )
+		GROUP BY pl.DeliveryNo, tci.ItemCode
+	)
 	INSERT INTO @tblCargoItemCopy
 		(
 			[DeliveryNo],
@@ -723,19 +809,44 @@ DECLARE @tblTransport TABLE(
 			[CopyFlg],
 			[BatchFlg]
 		)
-	SELECT pl.DeliveryNo, '', '000001', tci.ItemCode, MAX(tci.ItemName), '', pl.PalletNo, MAX(tci.QtyUnit), MAX(tci.QtyUnitID), MAX(tci.PalletQty), MAX(CAST(tci.PickingFlg AS INT)), MAX(tci.Comment), MAX(tci.StockQty), SUM(tci.NetWeight), SUM(tci.GrossWeight), 1, MAX(CAST(tci.BatchFlg AS INT))
-	FROM @tblCargo tc 
-	INNER JOIN @tblCargoItem tci ON tci.DeliveryNo=tc.DeliveryNo
-	INNER JOIN @PalletLogic pl ON pl.PartnerID=tc.SourcePartnerID
-	WHERE (tci.ItemCode IN ('80000036', 'K00890000') OR EXISTS (SELECT 1 FROM tblXrefExceptions xe WHERE xe.ExType = 'PalletItemCode' AND xe.ExValue = tci.ItemCode))
-	GROUP BY pl.DeliveryNo, tci.ItemCode, pl.PalletNo
+	SELECT 
+		pa.DeliveryNo,
+		'',
+		ISNULL(pa.ExistingItemNo, RIGHT('000000' + CAST(pa.SeqNo AS VARCHAR(10)), 6)),
+		pa.ItemCode,
+		pa.ItemName,
+		'',
+		pa.SumQty,
+		pa.QtyUnit,
+		pa.QtyUnitID,
+		pa.SumPalletQty,
+		pa.MaxPickingFlg,
+		pa.MaxComment,
+		pa.MaxStockQty,
+		pa.SumNetWeight,
+		pa.SumGrossWeight,
+		1,
+		pa.MaxBatchFlg
+	FROM PalletAgg pa;
 
-	--DELETE All Items(singel Items)
-	DELETE tci FROM @tblCargoItem tci 
-	INNER JOIN @tblCargo tc ON tc.DeliveryNo=tci.DeliveryNo 
-	INNER JOIN @PalletLogic pl ON pl.PartnerID=tc.SourcePartnerID
-	WHERE (tci.ItemCode IN ('80000036', 'K00890000') OR EXISTS (SELECT 1 FROM tblXrefExceptions xe WHERE xe.ExType = 'PalletItemCode' AND xe.ExValue = tci.ItemCode))
+	-- Delete individual pallet items from original delivery notes
+	DELETE tci 
+	FROM @tblCargoItem tci 
+	INNER JOIN @tblCargo tc ON tc.DeliveryNo = tci.DeliveryNo 
+	INNER JOIN @PalletLogic pl ON pl.PartnerID = tc.SourcePartnerID
+	WHERE tc.Direction = 0
+	  AND (
+		  tci.ItemCode IN (
+			  '40000277', '40000278', '40000279', '40000280', '40000281',
+			  '70000003', '70000004', '70000005', '70000006', '80000036', 'K00890000'
+		  )
+		  OR EXISTS (
+			  SELECT 1 FROM tblXrefExceptions xe 
+			  WHERE xe.ExType = 'PalletItemCode' AND xe.ExValue = tci.ItemCode
+		  )
+	  )
 
+	-- Insert aggregated pallet items under the merged DeliveryNo
 	INSERT INTO @tblCargoItem
 		(
 			[DeliveryNo],
@@ -755,27 +866,27 @@ DECLARE @tblTransport TABLE(
 			[CopyFlg],
 			[BatchFlg]
 		)
-		SELECT 
-			[DeliveryNo],
-			[ItemNo],
-			[ItemCode],
-			[ItemName],
-			[OrderNo],
-			[Qty],
-			[QtyUnit],
-			[QtyUnitID],
-			[PalletQty],
-			[PickingFlg],
-			[Comment],
-			[StockQty],
-			[NetWeight],
-			[GrossWeight],
-			[CopyFlg],
-			[BatchFlg]
-		FROM @tblCargoItemCopy
-		WHERE CopyFlg=1
+	SELECT 
+		[DeliveryNo],
+		[ItemNo],
+		[ItemCode],
+		[ItemName],
+		[OrderNo],
+		[Qty],
+		[QtyUnit],
+		[QtyUnitID],
+		[PalletQty],
+		[PickingFlg],
+		[Comment],
+		[StockQty],
+		[NetWeight],
+		[GrossWeight],
+		[CopyFlg],
+		[BatchFlg]
+	FROM @tblCargoItemCopy
+	WHERE CopyFlg = 1
 	
-	
+	-- Insert 1 merged @tblCargo header per @PalletLogic partner (summing NetWeight and Qty across all pallet types)
 	INSERT INTO @tblCargo(
 			[DeliveryNo],
 			[Weight],
@@ -793,10 +904,10 @@ DECLARE @tblTransport TABLE(
 			[StageNo]
 		)
 	SELECT 
-		tci.DeliveryNo,
-		tci.NetWeight,
-		tci.Qty,
-		'',--Comment
+		pl.DeliveryNo,
+		ISNULL(agg.TotalWeight, 0),
+		ISNULL(agg.TotalColli, 1),
+		'',
 		tcc.DeliveryDate,
 		tcc.PickupDate,
 		tcc.SourceSideCode, 
@@ -807,24 +918,28 @@ DECLARE @tblTransport TABLE(
 		tcc.ContactPhone,
 		tcc.Direction,
 		tcc.StageNo
-	FROM @tblCargoItem tci 
-		INNER JOIN @PalletLogic pl ON pl.DeliveryNo=tci.DeliveryNo
-		INNER JOIN @tblCargo tcc ON tcc.DeliveryNo=pl.SrcDeliveryNo   WHERE NOT EXISTS(
-		SELECT * FROM @tblCargo tc WHERE tc.DeliveryNo=tci.DeliveryNo
-	)
+	FROM @PalletLogic pl
+	INNER JOIN @tblCargo tcc ON tcc.DeliveryNo = pl.SrcDeliveryNo
+	CROSS APPLY (
+		SELECT 
+			SUM(ISNULL(tci.NetWeight, 0)) AS TotalWeight,
+			SUM(ISNULL(tci.Qty, 0)) AS TotalColli
+		FROM @tblCargoItem tci
+		WHERE tci.DeliveryNo = pl.DeliveryNo
+	) agg
+	WHERE NOT EXISTS (
+		SELECT 1 FROM @tblCargo tc WHERE tc.DeliveryNo = pl.DeliveryNo
+	);
 
-
-	------EXCLUD BECAUSE OF S4  UPGRADE!!!
-	/*
-	DELETE tc FROM @tblCargo tc WHERE NOT EXISTS(
-		SELECT * FROM @tblCargoItem tci WHERE tci.DeliveryNo=tc.DeliveryNo)
-	*/
-	/*
-	SELECT * FROM @PalletLogic
-	SELECT * FROM @tblCargoItemCopy
-	SELECT * FROM @tblCargo
-	SELECT * FROM @tblCargoItem
-	*/
+	-- Remove original pallet delivery notes that now have no remaining items after pallet aggregation
+	DELETE tc
+	FROM @tblCargo tc
+	INNER JOIN @PalletLogic pl ON pl.PartnerID = tc.SourcePartnerID
+	WHERE tc.Direction = 0
+	  AND tc.DeliveryNo <> pl.DeliveryNo
+	  AND NOT EXISTS (
+		  SELECT 1 FROM @tblCargoItem tci WHERE tci.DeliveryNo = tc.DeliveryNo
+	  );
 
 
 	--Define Exit points
@@ -837,7 +952,6 @@ DECLARE @tblTransport TABLE(
 		INSERT INTO tblLog(SPName,Inparams,Outparams,Msg,SuccessFlg, ProcessID, TransferIn,TransportNo)
 		SELECT 'spLoadTransportToMW','@TransferID='+CAST(@TransferID AS VARCHAR(20)),'',@Msg,0,5,@TransferID,@TransportNo
 		SET @SuccessFlg=0
-		--SELECT @SuccessFlg,@Msg --Just for testing
 		UPDATE tblTransferIn
 		SET TransformFlg=0
 		WHERE id=@TransferID		
@@ -852,7 +966,6 @@ DECLARE @tblTransport TABLE(
 		INSERT INTO tblLog(SPName,Inparams,Outparams,Msg,SuccessFlg, ProcessID, TransferIn,TransportNo)
 		SELECT 'spLoadTransportToMW','@TransferID='+CAST(@TransferID AS VARCHAR(20)),'',@Msg,0,5,@TransferID,@TransportNo
 		SET @SuccessFlg=0
-		--SELECT @SuccessFlg,@Msg --Just for testing
 		UPDATE tblTransferIn
 		SET TransformFlg=0
 		WHERE id=@TransferID
@@ -867,7 +980,6 @@ DECLARE @tblTransport TABLE(
 		INSERT INTO tblLog(SPName,Inparams,Outparams,Msg,SuccessFlg, ProcessID, TransferIn,TransportNo)
 		SELECT 'spLoadTransportToMW','@TransferID='+CAST(@TransferID AS VARCHAR(20)),'',@Msg,0,5,@TransferID,@TransportNo
 		SET @SuccessFlg=0
-		--SELECT @SuccessFlg,@Msg --Just for testing
 		UPDATE tblTransferIn
 		SET TransformFlg=0
 		WHERE id=@TransferID
@@ -886,14 +998,12 @@ DECLARE @tblTransport TABLE(
 			INSERT INTO tblLog(SPName,Inparams,Outparams,Msg,SuccessFlg, ProcessID, TransferIn,TransportNo)
 			SELECT 'spLoadTransportToMW','@TransferID='+CAST(@TransferID AS VARCHAR(20)),'',@Msg,0,5,@TransferID,@TransportNo
 			SET @SuccessFlg=0
-			--SELECT @SuccessFlg,@Msg --Just for testing
 			UPDATE tblTransferIn
 			SET TransformFlg=0
 			WHERE id=@TransferID
 
 			RETURN
 		END
-
 
 		--Check if merge is possible
 		IF EXISTS(SELECT * FROm @tblTransport tt WHERE ISNULL(MergeTransportNo,'')<>'' AND EXISTS(SELECT * FROM tblTransport tt2 WHERE tt2.TransportNo=ISNULL(MergeTransportNo,'') AND tt2.GLABsID IS NOT NULL))
@@ -918,7 +1028,6 @@ DECLARE @tblTransport TABLE(
 				INSERT INTO tblLog(SPName,Inparams,Outparams,Msg,SuccessFlg, ProcessID, TransferIn,TransportNo)
 				SELECT 'spLoadTransportToMW','@TransferID='+CAST(@TransferID AS VARCHAR(20)),'',@Msg,0,5,@TransferID,@TransportNo
 				SET @SuccessFlg=0
-				--SELECT @SuccessFlg,@Msg --Just for testing
 				UPDATE tblTransferIn
 				SET TransformFlg=0
 				WHERE id=@TransferID				
@@ -927,7 +1036,6 @@ DECLARE @tblTransport TABLE(
 			END
 		END
 	END
-	--Merge Transport No different, but picking not completed!!!! LATER
 	
 	--No shipment Rule found
 	IF EXISTS(SELECT * FROm @tblShipment WHERE ISNULL(ShipmentRule,'')='')
@@ -936,7 +1044,6 @@ DECLARE @tblTransport TABLE(
 		INSERT INTO tblLog(SPName,Inparams,Outparams,Msg,SuccessFlg, ProcessID, TransferIn,TransportNo)
 		SELECT 'spLoadTransportToMW','@TransferID='+CAST(@TransferID AS VARCHAR(20)),'',@Msg,0,5,@TransferID,@TransportNo
 		SET @SuccessFlg=0
-		--SELECT @SuccessFlg,@Msg --Just for testing
 		RETURN
 	END
 	
@@ -947,7 +1054,6 @@ DECLARE @tblTransport TABLE(
 		INSERT INTO tblLog(SPName,Inparams,Outparams,Msg,SuccessFlg, ProcessID, TransferIn,TransportNo)
 		SELECT 'spLoadTransportToMW','@TransferID='+CAST(@TransferID AS VARCHAR(20)),'',@Msg,0,5,@TransferID,@TransportNo
 		SET @SuccessFlg=0
-		--SELECT @SuccessFlg,@Msg --Just for testing
 		UPDATE tblTransferIn
 		SET TransformFlg=0
 		WHERE id=@TransferID		
@@ -965,7 +1071,6 @@ DECLARE @tblTransport TABLE(
 		WHERE id=@TransferID		
 		
 		SET @SuccessFlg=0
-		--SELECT @SuccessFlg,@Msg --Just for testing
 		RETURN
 	END
 	
@@ -976,21 +1081,12 @@ DECLARE @tblTransport TABLE(
 		INSERT INTO tblLog(SPName,Inparams,Outparams,Msg,SuccessFlg, ProcessID, TransferIn,TransportNo)
 		SELECT 'spLoadTransportToMW','@TransferID='+CAST(@TransferID AS VARCHAR(20)),'',@Msg,0,5,@TransferID,@TransportNo
 		SET @SuccessFlg=0
-		--SELECT @SuccessFlg,@Msg --Just for testing
 		UPDATE tblTransferIn
 		SET TransformFlg=0
 		WHERE id=@TransferID
 		
 		RETURN
 	END
-	
-	--Any item level change but locked LATER
-
-
-
-
-	--SELECT @SuccessFlg,@Msg
-
 	
 	----LOAD TO DB
 	IF EXISTS(SELECT * FROM tblTransport tr INNER JOIN @tblTransport trr ON trr.TransportNo=tr.TransportNo)
@@ -1034,21 +1130,21 @@ DECLARE @tblTransport TABLE(
 			tr.DriverPhone,
 			tr.OrganizerID,
 			tr.MergeTransportNo,
-			CASE WHEN tr.MergeTransportNo IS NULL THEN 0 ELSE NULL END --Merge transports should not be transferred
+			CASE WHEN tr.MergeTransportNo IS NULL THEN 0 ELSE NULL END
 		FROM @tblTransport tr
 	END
 
-		--Compare Stations!!!!
+	--Compare Stations!!!!
 	IF EXISTS(SELECT ts.TransportID FROm tblShipment ts INNER JOIN @tblShipment tts ON tts.TransportID=ts.TransportID)
 	BEGIN
 		UPDATE ts
 		SET ts.Priority=ISNULL(tts.Priority,''), ts.Status=0
-		FROM tblShipment ts INNER JOIN @tblShipment tts ON tts.TransportID=ts.TransportID
+		FROM tblShipment ts INNER JOIN @tblShipment tts ON tts.TransportID=ts.TransportID AND tts.SiteCode=ts.SiteCode
 		AND (ISNULL(tts.Priority,'')<>ts.Priority)
 
 		UPDATE ts
 		SET ts.PickupDate=tts.PickupDate, ts.Status=0
-		FROM tblShipment ts INNER JOIN @tblShipment tts ON tts.TransportID=ts.TransportID
+		FROM tblShipment ts INNER JOIN @tblShipment tts ON tts.TransportID=ts.TransportID AND tts.SiteCode=ts.SiteCode
 		AND ( ISNULL(tts.PickupDate,GETDATE())<>ISNULL(ts.PickupDate,GETDATE()))
 	END
 	
@@ -1070,9 +1166,9 @@ DECLARE @tblTransport TABLE(
 			ISNULL(ts.Priority,''),
 			ts.ShipmentRule,
 			ts.PickupDate,
-			0,---Status
+			0,
 			ts.SiteCode,
-			0,--DelegateFlg
+			0,
 			CASE WHEN ISNULL((SELECT TOP 1 txs.AutoBlockFlg FROM tblXrefShipmentRule txs WHERE txs.GLABsID=ts.ShipmentRule),(SELECT TOP 1 txs.AutoBlockFlg FROM tblXrefShipmentRule txs WHERE txs.IntercompanyGLABsID=ts.ShipmentRule))=1 THEN 1 ELSE NULL END,
 			ISNULL(ts.SAPTemplateID,(SELECT tst.id FROm tblShipmentStatusTemplate tst WHERE tst.DefaultFlg=1))
 		  FROm @tblShipment ts 
@@ -1084,13 +1180,24 @@ DECLARE @tblTransport TABLE(
 		SELECT @TransportID=ts.TransportID FROM @tblShipment ts
 	END
 
+	-- Always keep StageNo and Buyer metadata in sync with the latest SAP IDOC (without resetting GLABs Status if only StageNo/Buyer changed)
+	UPDATE tc
+	SET tc.StageNo      = tcc.StageNo,
+	    tc.BuyerName    = ISNULL(tcc.BuyerName, tc.BuyerName),
+	    tc.BuyerAddress = ISNULL(tcc.BuyerAddress, tc.BuyerAddress)
+	FROM tblCargo tc
+	INNER JOIN @tblCargo tcc ON tcc.DeliveryNo = tc.DeliveryNo AND tc.TransportID = @TransportID
+	WHERE ISNULL(tc.StageNo, '') <> ISNULL(tcc.StageNo, '')
+	   OR ISNULL(tc.BuyerName, '') <> ISNULL(tcc.BuyerName, '')
+	   OR ISNULL(tc.BuyerAddress, '') <> ISNULL(tcc.BuyerAddress, '');
+
 	--Update Cargos
 	UPDATE tc
-	SET tc.Comment=tcc.Comment, tc.ContactInfo=tcc.ContactInfo,/*tc.PickupDate=tcc.PickupDate,*/tc.DeliveryDate=tcc.DeliveryDate,tc.Status=0,tc.Colli=tcc.Colli, tc.StageNo=tcc.StageNo, tc.Weight=tcc.Weight, tc.ContactPhone=tcc.ContactPhone, tc.SourcePartnerID=tcc.SourcePartnerID, tc.DestinationPartnerID=tcc.DestinationPartnerID
+	SET tc.Comment=tcc.Comment, tc.ContactInfo=tcc.ContactInfo,tc.DeliveryDate=tcc.DeliveryDate,tc.Status=0,tc.Colli=tcc.Colli, tc.StageNo=tcc.StageNo, tc.Weight=tcc.Weight, tc.ContactPhone=tcc.ContactPhone, tc.SourcePartnerID=tcc.SourcePartnerID, tc.DestinationPartnerID=tcc.DestinationPartnerID, tc.BuyerName=tcc.BuyerName, tc.BuyerAddress=tcc.BuyerAddress
 	FROM tblCargo tc INNER JOIN @tblCargo tcc ON tcc.DeliveryNo=tc.DeliveryNo AND tc.TransportID=@TransportID
-	AND ((tc.Comment<>tcc.Comment OR tc.ContactInfo<>tcc.ContactInfo /*OR tc.PickupDate<>tcc.PickupDate*/ OR tc.Colli<>tcc.Colli OR tc.Weight<>tcc.Weight OR tc.ContactPhone<>tcc.ContactPhone OR tc.SourcePartnerID<>tcc.SourcePartnerID OR tc.DestinationPartnerID<>tcc.DestinationPartnerID) 
+	AND ((ISNULL(tc.Comment,'')<>ISNULL(tcc.Comment,'') OR ISNULL(tc.ContactInfo,'')<>ISNULL(tcc.ContactInfo,'') OR ISNULL(tc.Colli,0)<>ISNULL(tcc.Colli,0) OR ISNULL(tc.Weight,0)<>ISNULL(tcc.Weight,0) OR ISNULL(tc.ContactPhone,'')<>ISNULL(tcc.ContactPhone,'') OR ISNULL(tc.SourcePartnerID,'')<>ISNULL(tcc.SourcePartnerID,'') OR ISNULL(tc.DestinationPartnerID,'')<>ISNULL(tcc.DestinationPartnerID,'')) 
 	OR (tc.Status=2)
-	)--OR tc.DeliveryDate<>tcc.DeliveryDate)
+	)
 	   
 	--Insert Cargo
 	 INSERT INTO [dbo].[tblCargo]
@@ -1110,7 +1217,9 @@ DECLARE @tblTransport TABLE(
 			   ,[Status]
 			   ,[Direction]
 			   ,[StageNo]
-			   ,[ContactPhone])
+			   ,[ContactPhone]
+			   ,[BuyerName]
+			   ,[BuyerAddress])
 	SELECT	
 		@TransportID,
 		tcc.DeliveryNo,
@@ -1128,7 +1237,9 @@ DECLARE @tblTransport TABLE(
 		0,
 		tcc.Direction,
 		tcc.StageNo,
-		tcc.ContactPhone
+		tcc.ContactPhone,
+		tcc.BuyerName,
+		tcc.BuyerAddress
 	FROM @tblCargo tcc 
 	WHERE NOT EXISTS(SELECT * FROM tblCargo tc WHERE tc.DeliveryNo=tcc.DeliveryNo AND tc.TransportID=@TransportID)
 
@@ -1139,7 +1250,18 @@ DECLARE @tblTransport TABLE(
 	WHERE tc.TransportID=@TransportID
 	AND NOT EXISTS(SELECT * FROM @tblCargo tcc WHERE tcc.DeliveryNo=tc.DeliveryNo)
 	
-	
+	-- Sync EAN without resetting GLABs status when only EAN is populated
+	UPDATE tci
+	SET tci.EAN = ISNULL(tcci.EAN, tci.EAN)
+	FROM tblCargoItem tci
+	INNER JOIN @tblCargoItem tcci
+	    ON tcci.DeliveryNo = tci.DeliveryNo
+	   AND tcci.ItemCode = tci.ItemCode
+	   AND tcci.ItemNo = tci.ItemNo
+	   AND tci.TransportID = @TransportID
+	WHERE ISNULL(tci.EAN, '') <> ISNULL(tcci.EAN, '')
+	  AND ISNULL(tcci.EAN, '') <> '';
+
 	--Items: Match on DeliveryNo and ItemCode to prevent duplicate rows and picking lock delete failures
 	UPDATE tci
 	SET tci.Qty=tcci.Qty, 
@@ -1154,7 +1276,8 @@ DECLARE @tblTransport TABLE(
 	    tci.GrossWeight=tcci.GrossWeight, 
 	    tci.BatchFlg=tcci.BatchFlg, 
 	    tci.Comment=tcci.Comment,
-	    tci.ItemName=tcci.ItemName
+	    tci.ItemName=tcci.ItemName,
+	    tci.EAN=ISNULL(tcci.EAN, tci.EAN)
 	FROM tblCargoItem tci 
 	INNER JOIN @tblCargoItem tcci 
 	    ON tcci.DeliveryNo=tci.DeliveryNo 
@@ -1162,6 +1285,7 @@ DECLARE @tblTransport TABLE(
 	   AND tcci.ItemNo=tci.ItemNo 
 	   AND tci.TransportID=@TransportID 
 	WHERE ISNULL(tci.SourceStatus, 0) NOT IN (-1, 3)
+	  AND ISNULL(tci.DestinationStatus, 0) NOT IN (-1, 3)
 	  AND ((ISNULL(tci.Qty,0)<>ISNULL(tcci.Qty,0) OR ISNULL(tci.PalletQty,0)<>ISNULL(tcci.PalletQty,0) OR ISNULL(tci.QtyUnitID,'')<>ISNULL(tcci.QtyUnitID,'') OR ISNULL(tci.PickingFlg,0)<>ISNULL(tcci.PickingFlg,0) OR ISNULL(tci.StockQty,0)<>ISNULL(tcci.StockQty,0) OR ISNULL(tci.BatchFlg,0)<>ISNULL(tcci.BatchFlg,0) OR ISNULL(tci.Comment,'')<>ISNULL(tcci.Comment,'') OR ISNULL(tci.NetWeight,0)<>ISNULL(tcci.NetWeight,0) OR ISNULL(tci.GrossWeight,0)<>ISNULL(tcci.GrossWeight,0)) 
 	   OR (tci.DestinationStatus=2 OR tci.SourceStatus=2))
 
@@ -1185,7 +1309,8 @@ DECLARE @tblTransport TABLE(
 			   ,TransportID
 			   ,NetWeight
 			   ,GrossWeight
-			   ,BatchFlg)
+			   ,BatchFlg
+			   ,EAN)
 	SELECT 
 		tci.DeliveryNo,
 		tci.ItemNo,
@@ -1206,7 +1331,8 @@ DECLARE @tblTransport TABLE(
 		@TransportID,
 		tci.NetWeight,
 		tci.GrossWeight,
-		tci.BatchFlg
+		tci.BatchFlg,
+		tci.EAN
 	FROM @tblCargoItem tci 
 	WHERE NOT EXISTS(
 		SELECT * FROM tblCargoItem tcci 
@@ -1214,6 +1340,7 @@ DECLARE @tblTransport TABLE(
 		  AND tcci.ItemCode=tci.ItemCode 
 		  AND tcci.TransportID=@TransportID
 		  AND ISNULL(tcci.SourceStatus, 0) NOT IN (-1, 3)
+		  AND ISNULL(tcci.DestinationStatus, 0) NOT IN (-1, 3)
 	)
 
 	UPDATE tci
@@ -1226,7 +1353,6 @@ DECLARE @tblTransport TABLE(
 		WHERE tcci.DeliveryNo=tci.DeliveryNo 
 		  AND tcci.ItemCode=tci.ItemCode
 	  )
-	-----------
 
 	--Archive
 	INSERT INTO [dbo].[tblTransferTransportArchive]
@@ -1388,6 +1514,7 @@ DECLARE @tblTransport TABLE(
 			   ,[NetWeight]
 			   ,[GrossWeight]
 			   ,[BatchFlg]
+			   ,[EAN]
 			   )
 	SELECT 
 			[id]
@@ -1407,6 +1534,7 @@ DECLARE @tblTransport TABLE(
 			,[NetWeight]
 			,[GrossWeight]
 			,[BatchFlg]
+			,[EAN]
 	FROM [dbo].[tblTransferTransportDeliveryItem]
 	WHERE TransferID=@TransferID
 
@@ -1496,7 +1624,6 @@ BEGIN CATCH
 	SELECT @Msg=ERROR_MESSAGE() 
 	
 	SET @TransportNo=ISNULL((SELECT tt.TransportNo FROm tblTransferTransport tt WHERE tt.TransferID=@TransferID),(SELECT tt.TransportNo FROm tblTransferTransportArchive tt WHERE tt.TransferID=@TransferID))
-	--SET @Msg='SAP Load failure'
 	INSERT INTO tblLog(SPName,Inparams,Outparams,Msg,SuccessFlg, ProcessID, TransferIn,TransportNo)
 	SELECT 'spLoadTransportToMW','@TransferID='+CAST(@TransferID AS VARCHAR(20)),'',@Msg,0,5,@TransferID,@TransportNo
 
