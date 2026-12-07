@@ -711,7 +711,10 @@ BEGIN
 		END
 
 		SELECT @ReturnMsg = ReturnMsg FROM [dbo].[tblTransferOut] WHERE id = @TransferID;
-		SET @Base64Pdf = LTRIM(RTRIM(JSON_VALUE(@ReturnMsg, '$.response')));
+		-- OPENJSON WITH NVARCHAR(MAX) required because JSON_VALUE() truncates/returns NULL above 4000 chars!
+		SELECT @Base64Pdf = LTRIM(RTRIM(j.[response]))
+		FROM OPENJSON(@ReturnMsg)
+		WITH ([response] NVARCHAR(MAX) '$.response') j;
 
 		IF ISNULL(@Base64Pdf, '') = '' OR LEN(@Base64Pdf) < 100
 		BEGIN
