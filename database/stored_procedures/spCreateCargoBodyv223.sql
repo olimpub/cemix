@@ -5,7 +5,7 @@ SET QUOTED_IDENTIFIER ON
 GO
 
 
-CREATE PROCEDURE [dbo].[spCreateCargoBodyv223](
+CREATE OR ALTER PROCEDURE [dbo].[spCreateCargoBodyv223](
 	@TransferID INT,
 	@CargoID INT,
 	@Body NVARCHAR(MAX) OUT,
@@ -537,10 +537,12 @@ BEGIN
 
 	INSERT INTO JSONText
 		SELECT @TransferID,'included.included'+CAST(@IncludedCtr AS VARCHAR(2))+'.type','''shipmentStations''','' 
-	/*
-	INSERT INTO JSONText
-		SELECT @TransferID,'included.included'+CAST(@IncludedCtr AS VARCHAR(2))+'.attributes.specials.cargoGrouping','CAST(1 AS BIT)','' 
-	*/
+	-- Interfactory (source & destination plants both present): enable cargoGrouping on destinationStation too
+	IF(ISNULL(@SourceSiteID,'')<>'' AND ISNULL(@DestinationSiteID,'')<>'')
+	BEGIN
+		INSERT INTO JSONText
+			SELECT @TransferID,'included.included'+CAST(@IncludedCtr AS VARCHAR(2))+'.attributes.specials.cargoGrouping','CAST(1 AS BIT)','' 
+	END
 	INSERT INTO JSONText
 		SELECT @TransferID,'included.included'+CAST(@IncludedCtr AS VARCHAR(2))+'.relationships.shipmentRuleOrigin.data.type','''shipmentRules''','' 
 
