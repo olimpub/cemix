@@ -3864,6 +3864,7 @@ BEGIN
 			@DeliveryNosDisplay NVARCHAR(1000),
 			@DeliveryCount      INT = 1,
 			@SiteCode           VARCHAR(15),
+			@DestSiteCode       VARCHAR(15),
 			@SelfOrganized      BIT,
 			@PickupDateRaw      VARCHAR(20),
 			@IssueDate          VARCHAR(20),
@@ -3918,6 +3919,7 @@ BEGIN
 		@TransportID       = tc.TransportID,
 		@PrimaryDeliveryNo = tc.DeliveryNo,
 		@SiteCode          = tc.SourceSiteCode,
+		@DestSiteCode      = LTRIM(RTRIM(ISNULL(tc.DestinationSiteCode, ''))),
 		@PickupDateRaw     = tc.PickupDate,
 		@DestPartnerID     = LTRIM(RTRIM(ISNULL(tc.DestinationPartnerID, ''))),
 		@ConsigneeGroupKey = ISNULL(NULLIF(LTRIM(RTRIM(tc.DestinationPartnerID)), ''), 'DELIVERY:' + tc.DeliveryNo),
@@ -3990,7 +3992,10 @@ BEGIN
 		RETURN;
 	END
 
-	-- Resolve Consignee (Árufogadó - WE) & Country from tblPartner FIRST so language/units are set
+	-- Resolve Consignee (Árufogadó - WE) & Country:
+	-- 1) tblPartner (regular customers & external plants like WG112)
+	-- 2) tblClientParams (interfactory Cemix plants like H311/H312/H314/H315 whose partner_id is in tblClientParams!)
+	-- 3) tblTransferTransportDeliveryArchive (direct SAP XML WE partner fallback)
 	SELECT TOP 1
 		@ConsigneeName    = tp.PartnerName,
 		@ConsigneeCountry = UPPER(LTRIM(RTRIM(ISNULL(tp.PartnerCountry, '')))),
@@ -4005,7 +4010,51 @@ BEGIN
 			ISNULL(tp.PartnerAddress, N'')
 		))
 	FROM [dbo].[tblPartner] tp
-	WHERE tp.GLABsID = @DestPartnerID;
+	WHERE tp.GLABsID = @DestPartnerID
+	   OR tp.PartnerCode = @DestPartnerID;
+
+	IF ISNULL(LTRIM(RTRIM(@ConsigneeName)), N'') = N''
+	BEGIN
+		SELECT TOP 1
+			@ConsigneeName    = cp.WHName,
+			@ConsigneeCountry = UPPER(LTRIM(RTRIM(ISNULL(cp.WHCountry, 'HU')))),
+			@ConsigneeAddress = LTRIM(RTRIM(
+				CASE
+					WHEN UPPER(LTRIM(RTRIM(ISNULL(cp.WHCountry, 'HU')))) NOT IN ('', 'HU')
+					THEN UPPER(LTRIM(RTRIM(cp.WHCountry))) + N'-'
+					ELSE N''
+				END +
+				ISNULL(NULLIF(cp.WHZIP, '') + N' ', N'') +
+				ISNULL(NULLIF(cp.WHCity, '') + N', ', N'') +
+				ISNULL(cp.WHAddress, N'')
+			))
+		FROM [dbo].[tblClientParams] cp
+		WHERE (@DestPartnerID <> '' AND cp.partner_id = @DestPartnerID)
+		   OR (@DestSiteCode <> '' AND cp.SiteCode = @DestSiteCode);
+	END
+
+	IF ISNULL(LTRIM(RTRIM(@ConsigneeName)), N'') = N''
+	BEGIN
+		SELECT TOP 1
+			@ConsigneeName    = da.PartnerName,
+			@ConsigneeCountry = UPPER(LTRIM(RTRIM(ISNULL(da.PartnerCountry, 'HU')))),
+			@ConsigneeAddress = LTRIM(RTRIM(
+				CASE
+					WHEN UPPER(LTRIM(RTRIM(ISNULL(da.PartnerCountry, 'HU')))) NOT IN ('', 'HU')
+					THEN UPPER(LTRIM(RTRIM(da.PartnerCountry))) + N'-'
+					ELSE N''
+				END +
+				ISNULL(NULLIF(da.PartnerZIP, '') + N' ', N'') +
+				ISNULL(NULLIF(da.PartnerCity, '') + N', ', N'') +
+				ISNULL(da.PartnerAddress, N'')
+			))
+		FROM [dbo].[tblTransferTransportDeliveryArchive] da
+		INNER JOIN [dbo].[tblTransferTransportArchive] ta ON ta.TransferID = da.TransferID
+		INNER JOIN @ConsigneeDeliveries cd ON cd.DeliveryNo = da.DeliveryNo
+		WHERE ta.TransportNo = @TransportID
+		  AND NULLIF(LTRIM(RTRIM(da.PartnerName)), N'') IS NOT NULL
+		ORDER BY da.TransferID DESC;
+	END
 
 	SET @ConsigneeCountry = ISNULL(@ConsigneeCountry, '');
 	SET @IsEnglish        = CASE WHEN @ConsigneeCountry <> '' AND @ConsigneeCountry <> 'HU' THEN 1 ELSE 0 END;
@@ -4247,10 +4296,10 @@ BEGIN
 			SET @BuyerAddress = N'';
 		END
 
-		SET @ConsigneeName    = ISNULL(@ConsigneeName, N'');
-		SET @ConsigneeAddress = ISNULL(@ConsigneeAddress, N'');
-		SET @BuyerName        = ISNULL(NULLIF(@BuyerName, N''), @ConsigneeName);
-		SET @BuyerAddress     = ISNULL(NULLIF(@BuyerAddress, N''), CASE WHEN CHARINDEX(N' / ', @BuyerName) > 0 THEN N'' ELSE @ConsigneeAddress END);
+		SET @ConsigneeName    = ISNULL(NULLIF(LTRIM(RTRIM(@ConsigneeName)), N''), ISNULL(@BuyerName, N''));
+		SET @ConsigneeAddress = ISNULL(NULLIF(LTRIM(RTRIM(@ConsigneeAddress)), N''), ISNULL(@BuyerAddress, N''));
+		SET @BuyerName        = ISNULL(NULLIF(LTRIM(RTRIM(@BuyerName)), N''), @ConsigneeName);
+		SET @BuyerAddress     = ISNULL(NULLIF(LTRIM(RTRIM(@BuyerAddress)), N''), CASE WHEN CHARINDEX(N' / ', @BuyerName) > 0 THEN N'' ELSE @ConsigneeAddress END);
 
 		SET @BuyerDisplay = CASE
 			WHEN @BuyerAddress <> N'' THEN @BuyerName + N' (' + @BuyerAddress + N')'
